@@ -1,0 +1,322 @@
+/// The files of a new program. `@NAME@` is the program, `@SPACE@` its namespace, `@ABOUT@` its
+/// description, `@REPO@` its GitHub repository, `@VEIN@` where the library comes from.
+namespace vein.tool
+
+priv struct File { path: str, text: str, run: bool = false }
+
+priv fn files() -> Vec<File> {
+    [
+        File { path: "package.blood", text: PACKAGE.clone() },
+        File { path: "main.blood", text: MAIN.clone() },
+        File { path: "main_tests.blood", text: TESTS.clone() },
+        File { path: "README.md", text: README.clone() },
+        File { path: ".gitignore", text: ".blood/\n/@NAME@\n/dist/\n" },
+        File { path: "install.sh", text: INSTALL.clone(), run: true },
+        File { path: "scripts/build.sh", text: BUILD.clone(), run: true },
+        File { path: "scripts/pack.sh", text: PACK.clone(), run: true },
+        File { path: "scripts/formula.sh", text: FORMULA.clone(), run: true },
+        File { path: ".github/workflows/ci.yml", text: CI.clone() },
+        File { path: ".github/workflows/release.yml", text: RELEASE.clone() },
+    ]
+}
+
+priv const PACKAGE: str = r#"/// @ABOUT@
+Package {
+    name: "@SPACE@"
+    version: "0.1.0"
+    entry: "@SPACE@.main"
+    toolchain: "0.0.26"
+    deps: [
+        Dep { name: "vein", source: @VEIN@, caps: [.Env, .Fs, .Process, .Stdio, .Tty] }
+    ]
+}
+"#
+
+priv const MAIN: str = r#"namespace @SPACE@
+
+const APP: vein.App = vein.App { name: "@NAME@", version: VERSION, config: true }
+const VERSION: str = "0.1.0"
+
+/// @ABOUT@
+@derive(cli.Command)
+pub struct Args { common: vein.Common, cmd: Cmd }
+
+@derive(cli.Command)
+pub enum Cmd {
+    /// Say hello to someone
+    Greet {
+        /// Who to greet; asks when left out
+        @cli.Command(positional: true)
+        name: Option<str> = .None,
+        /// Shout it
+        @cli.Command(short: "l")
+        loud: bool = false,
+    },
+    /// List the greetings
+    List,
+}
+
+pub fn act(a: Args) needs { vein.Sys } fails { vein.Fail } {
+    vein.apply(a.common)
+    match a.cmd {
+        .Greet { name, loud } => {
+            let who = match name { .Some(n) => n.clone(), .None => vein.ask("Who should I greet?", default: "you")? }
+            if who.contains("@") { fail vein.Fail { what: "$who is an address, not a name", hint: "@NAME@ greet ${who[0..who.find("@") ?? 0]}" } }
+            let text = "Hello, $who!"
+            vein.say(if loud { text.upper() } else { text })
+        },
+        .List => vein.table(["Greeting", "Language"], [["Hello", "English"], ["Namaste", "Hindi"], ["Hola", "Spanish"]]),
+    }
+}
+
+pub fn main() -> u8 {
+    provide { vein.Host } { vein.run<Args>(APP) { a => try act(a) } }
+}
+"#
+
+priv const TESTS: str = r#"namespace @SPACE@.main_tests
+
+fn run(line: str) -> u8 needs { vein.Sys } { vein.run_args<@SPACE@.Args>(vein.App { name: "@NAME@" }, vein.words(line)) { a => try @SPACE@.act(a) } }
+
+test "greets" {
+    provide { vein.Test } {
+        assert run("greet Ann --loud") == 0
+        assert vein.printed() == "HELLO, ANN!\n"
+    }
+}
+
+test "asks who" {
+    provide { vein.Test } {
+        vein.type_keys("Bo\r")
+        assert run("greet") == 0
+        assert vein.printed() == "Hello, Bo!\n"
+    }
+}
+
+test "explains what went wrong" {
+    provide { vein.Test } {
+        assert run("greet a@b.c") == 1
+        assert vein.told().contains("try: @NAME@ greet a")
+    }
+}
+"#
+
+priv const README: str = r#"# @NAME@
+
+@ABOUT@
+
+    curl -fsSL https://raw.githubusercontent.com/@REPO@/main/install.sh | sh
+
+Then run `@NAME@ --help`. Tab completion: `@NAME@ --completions zsh` (also `bash` and `fish`) prints the script for your shell.
+
+Defaults for any option can go in `~/.config/@NAME@/config.toml`:
+
+    quiet = true
+
+    [greet]
+    loud = true
+
+## Development
+
+    blood run -- greet
+    blood test
+    vein check
+    vein release minor
+
+`vein release` tags a version. GitHub then builds it for macOS and Linux and publishes it.
+"#
+
+priv const INSTALL: str = r#"#!/bin/sh
+# Installs @NAME@ from its GitHub releases.
+#   VERSION=0.1.0     a certain version instead of the latest
+#   INSTALL_DIR=DIR   where to put it (default: ~/.local/bin)
+set -eu
+repo=@REPO@
+die() { echo "@NAME@ install: $*" >&2; exit 1; }
+
+# Everything is in a function, so that a download that breaks off runs nothing.
+main() {
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) name=@NAME@-macos-arm64;;
+    Darwin-x86_64) name=@NAME@-macos-x64;;
+    Linux-x86_64) name=@NAME@-linux-x64;;
+    Linux-aarch64|Linux-arm64) name=@NAME@-linux-arm64;;
+    *) die "there is no download for $(uname -s) on $(uname -m)";;
+  esac
+  base=https://github.com/$repo/releases
+  if [ -n "${VERSION:-}" ]; then base=$base/download/v${VERSION#v}; else base=$base/latest/download; fi
+  base=${DOWNLOAD_URL:-$base}
+  dir=${INSTALL_DIR:-$HOME/.local/bin}
+  t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+  for f in "$name.tar.gz" "$name.tar.gz.sha256"; do
+    curl -fsSL --retry 3 -o "$t/$f" "$base/$f" || die "can't download $base/$f"
+  done
+  (
+    cd "$t"
+    if command -v sha256sum >/dev/null; then sha256sum -c "$name.tar.gz.sha256"; else shasum -a 256 -c "$name.tar.gz.sha256"; fi >/dev/null 2>&1
+  ) || die "the download is damaged; try again"
+  tar -xzf "$t/$name.tar.gz" -C "$t" @NAME@
+  v=$("$t/@NAME@" --version 2>&1) || die "it doesn't run on this system: $v"
+  mkdir -p "$dir"
+  # Moved into place in one step, also while an older one is running.
+  cp "$t/@NAME@" "$dir/.@NAME@.$$" && mv -f "$dir/.@NAME@.$$" "$dir/@NAME@" || die "can't write to $dir; set INSTALL_DIR"
+  echo "installed $v in $dir"
+  case ":$PATH:" in *":$dir:"*) ;; *) echo "add it to your PATH: export PATH=\"$dir:\$PATH\"";; esac
+}
+main
+"#
+
+priv const BUILD: str = r##"#!/usr/bin/env bash
+# Builds the release programs this machine can build, into dist/. On Linux it needs Docker.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
+mkdir -p dist
+PATH=$PATH:$HOME/.blood/bin
+if [ "$(uname -s)" = Darwin ]; then
+  blood build @SPACE@.main -o dist/@NAME@
+  dist/@NAME@ --version
+  scripts/pack.sh dist/@NAME@ @NAME@-macos-arm64
+  blood build @SPACE@.main -o dist/@NAME@ --target x86_64-apple-darwin
+  scripts/pack.sh dist/@NAME@ @NAME@-macos-x64
+  exit
+fi
+# An older Debian is used on purpose: a program built there also starts on newer systems.
+container=@NAME@-build-$$; trap 'docker rm -f $container >/dev/null 2>&1 || true' EXIT
+docker run --name $container -e BLOOD_VERSION="$blood_version" -v "$PWD:/src:ro" debian:12 bash -euo pipefail -c '
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl ca-certificates git clang-16 lld-16 > /dev/null
+  ln -s /usr/bin/clang-16 /usr/local/bin/clang
+  # Packed relocations would need a newer glibc.
+  real=$(readlink -f /usr/bin/ld.lld-16)
+  printf "#!/bin/bash\nexec -a ld.lld %s \"\$@\" --pack-dyn-relocs=none -z nopack-relative-relocs\n" "$real" > /usr/local/bin/ld.lld
+  chmod +x /usr/local/bin/ld.lld
+  ln -sf /usr/local/bin/ld.lld /usr/bin/ld.lld
+  rm -f /usr/lib/llvm-16/bin/ld.lld; ln -s /usr/local/bin/ld.lld /usr/lib/llvm-16/bin/ld.lld
+  curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+  export PATH=$HOME/.blood/bin:$PATH
+  mkdir /b; cd /src; tar --exclude=./.git --exclude=./dist --exclude=./.blood -cf - . | tar -xf - -C /b; cd /b
+  blood pkg fetch
+  blood test
+  blood build @SPACE@.main -o /@NAME@
+  /@NAME@ --version'
+docker cp -q $container:/@NAME@ dist/@NAME@
+case "$(uname -m)" in x86_64) arch=x64;; *) arch=arm64;; esac
+scripts/pack.sh dist/@NAME@ @NAME@-linux-$arch
+"##
+
+priv const PACK: str = r#"#!/usr/bin/env bash
+# Packs a built program for a release. Usage: scripts/pack.sh PROGRAM NAME
+set -euo pipefail
+cd "$(dirname "$0")/.."
+t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
+cp "$1" "$t/@NAME@"; chmod 755 "$t/@NAME@"
+extra=; if [ -f LICENSE ]; then cp LICENSE "$t/"; extra=LICENSE; fi
+COPYFILE_DISABLE=1 tar -czf "dist/$2.tar.gz" -C "$t" @NAME@ $extra
+rm "$1"
+cd dist
+if command -v sha256sum >/dev/null; then sha256sum "$2.tar.gz"; else shasum -a 256 "$2.tar.gz"; fi > "$2.tar.gz.sha256"
+"#
+
+priv const FORMULA: str = r##"#!/usr/bin/env bash
+# Writes a Homebrew formula for the downloads in dist/. Usage: scripts/formula.sh VERSION
+# To offer `brew install OWNER/tap/@NAME@`, copy it to Formula/@NAME@.rb in a repository OWNER/homebrew-tap.
+set -euo pipefail
+cd "$(dirname "$0")/../dist"
+url=https://github.com/@REPO@/releases/download/v$1
+sum() { cut -d' ' -f1 "@NAME@-$1.tar.gz.sha256"; }
+one() { printf '    on_%s do\n      url "%s/@NAME@-%s.tar.gz"\n      sha256 "%s"\n    end\n' "$1" "$url" "$2" "$(sum "$2")"; }
+class=$(echo @NAME@ | awk -F- '{for (i = 1; i <= NF; i++) printf "%s%s", toupper(substr($i, 1, 1)), substr($i, 2)}')
+{
+  echo "class $class < Formula"
+  echo "  desc \"@ABOUT@\""
+  echo "  homepage \"https://github.com/@REPO@\""
+  echo "  version \"$1\""
+  echo "  on_macos do"; one arm macos-arm64; one intel macos-x64; echo "  end"
+  echo "  on_linux do"; one arm linux-arm64; one intel linux-x64; echo "  end"
+  echo "  def install"
+  echo "    bin.install \"@NAME@\""
+  echo "    generate_completions_from_executable(bin/\"@NAME@\", \"--completions\")"
+  echo "  end"
+  echo "  test do"
+  echo "    assert_match version.to_s, shell_output(\"#{bin}/@NAME@ --version\")"
+  echo "  end"
+  echo "end"
+} > @NAME@.rb
+"##
+
+priv const CI: str = r#"name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: scripts/build.sh
+"#
+
+priv const RELEASE: str = r#"name: Release
+# A tag such as v0.1.0 builds, tests and publishes. Started by hand, it only builds and tests.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: The tag is the program's version
+        if: github.ref_type == 'tag'
+        run: grep -q "version. \"${GITHUB_REF_NAME#v}\"" package.blood
+      - name: Install Blood
+        if: runner.os == 'macOS'
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test
+        if: runner.os == 'macOS'
+        run: blood pkg fetch && blood test
+      - run: scripts/build.sh
+      - name: The install script works
+        run: DOWNLOAD_URL=file://$PWD/dist INSTALL_DIR=$RUNNER_TEMP/bin ./install.sh && "$RUNNER_TEMP/bin/@NAME@" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.runner }}
+          path: dist/*
+  publish:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          path: dist
+          merge-multiple: true
+      - run: scripts/formula.sh "${GITHUB_REF_NAME#v}"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --generate-notes
+"#

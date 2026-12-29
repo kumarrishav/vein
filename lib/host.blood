@@ -1,0 +1,24 @@
+/// What `main` and tests provide.
+namespace vein
+
+/// Everything a command may use: `provide { vein.Host }` in `main`.
+pub layer Host = { std.sys.Host, Term.Live }
+
+/// The same without the real world, for tests: the keyboard is what `type_keys` typed, files are
+/// in memory, and the environment is empty. Other programs do run.
+pub layer Test = { std.sys.Stdio.Capture, std.sys.Env.Test, std.sys.MemFs, std.sys.Tty.Live, std.sys.SystemProcess, Term.Live }
+
+/// Puts somebody at the keyboard who types `keys`: `\r` is enter, `\x1b[B` the down arrow.
+pub fn type_keys(keys: str) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.set_tty(true)
+    std.sys.Stdio.Capture.feed_text(keys)
+}
+
+/// What the program printed as its result so far, without styles.
+pub fn printed() -> str needs { std.sys.Stdio.CaptureControl } { plain(std.sys.Stdio.Capture.stdout_text() ?? "") }
+
+/// What it told the user so far, without styles.
+pub fn told() -> str needs { std.sys.Stdio.CaptureControl } { plain(std.sys.Stdio.Capture.stderr_text() ?? "") }
+
+/// The words of a command line, for `run_args`.
+pub fn words(line: str) -> Vec<std.bytes.Bytes> { [bytes_of(w) for w in std.text.split_whitespace(line)] }

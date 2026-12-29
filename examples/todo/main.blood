@@ -1,0 +1,92 @@
+/// A to-do list: commands, a file that keeps the data, tables, JSON and errors with a hint.
+///
+///     todo add "Buy tea" --tag home
+///     todo list --json
+///     todo done 1
+namespace todo
+
+const APP: vein.App = vein.App { name: "todo", version: "0.1.0", config: true }
+
+/// Keeps a to-do list
+@derive(cli.Command)
+pub struct Args {
+    common: vein.Common,
+    /// The file with the list
+    @cli.Command(env: "TODO_FILE")
+    file: str = "todo.json",
+    cmd: Cmd,
+}
+
+@derive(cli.Command)
+pub enum Cmd {
+    /// Add an item; asks for the text when left out
+    Add {
+        /// What to do
+        @cli.Command(positional: true)
+        text: Option<str> = .None,
+        /// A label, any number of times
+        @cli.Command(short: "t")
+        tag: Vec<str> = [],
+    },
+    /// Show what is left to do
+    @cli.Command(alias: "ls")
+    List {
+        /// Also show finished items
+        @cli.Command(short: "a")
+        all: bool = false,
+    },
+    /// Mark an item as finished
+    Done {
+        /// Its number in the list
+        @cli.Command(positional: true)
+        number: u64,
+    },
+    /// Remove every item
+    Clear,
+}
+
+@derive(std.Json)
+pub struct Item { text: str, tags: Vec<str>, done: bool }
+
+fn load(file: str) -> Vec<Item> needs { vein.Sys } fails { vein.Fail } {
+    if !vein.exists(file) { return [] }
+    let text = vein.read(file)?
+    try { std.json.decode<Vec<Item>>(text)? } catch { e => fail vein.Fail { what: "$file is not a to-do list: ${e.format()}" } }
+}
+
+fn save(file: str, items: Vec<Item>) needs { vein.Sys } fails { vein.Fail } { vein.write(file, std.json.encode(items))? }
+
+pub fn act(a: Args) needs { vein.Sys } fails { vein.Fail } {
+    vein.apply(a.common)
+    let items = load(a.file)?
+    match a.cmd {
+        .Add { text, tag } => {
+            let what = match text { .Some(t) => t.clone(), .None => vein.ask("What needs doing?")? }
+            items.push(Item { text: what, tags: tag.clone(), done: false })
+            save(a.file, items)?
+            vein.ok("Added item ${items.len()}")
+        },
+        .List { all } => {
+            let rows: Vec<Vec<str>> = []
+            for i in 0..items.len() {
+                if items[i].done && !all { continue }
+                rows.push(["${i + 1}", items[i].text.clone(), std.text.join(items[i].tags, ", "), if items[i].done { "yes" } else { "no" }])
+            }
+            if rows.is_empty() { vein.info("Nothing to do") }
+            vein.table(["Number", "Text", "Tags", "Done"], rows)
+        },
+        .Done { number } => {
+            if number == 0 || number > items.len() { fail vein.Fail { what: "there is no item $number", hint: "todo list", code: 3 } }
+            items[number - 1].done = true
+            save(a.file, items)?
+            vein.ok("Finished: ${items[number - 1].text}")
+        },
+        .Clear => {
+            if !vein.confirm("Remove ${items.len()} items?")? { fail vein.exit(1) }
+            save(a.file, [])?
+            vein.ok("Removed")
+        },
+    }
+}
+
+pub fn main() -> u8 { provide { vein.Host } { vein.run<Args>(APP) { a => try act(a) } } }

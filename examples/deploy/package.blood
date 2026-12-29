@@ -1,0 +1,6 @@
+Package {
+    name: "deploy"
+    version: "0.1.0"
+    entry: "deploy.main"
+    deps: [Dep { name: "vein", caps: [.Env, .Fs, .Process, .Stdio, .Tty] }]
+}

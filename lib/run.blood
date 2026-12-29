@@ -1,0 +1,161 @@
+/// The entry point: reads the command line, runs the command, and turns failures into messages
+/// and exit codes.
+namespace vein
+
+/// Everything `run` touches. `provide { vein.Host }` in `main` covers it.
+pub bundle Sys = { Term, std.sys.Env, std.sys.Fs, std.sys.Process }
+
+/// What a program is called and what it supports.
+pub struct App {
+    pub name: str
+    pub version: str = ""
+    /// Options may come from `~/.config/NAME/config.toml`.
+    pub config: bool = false
+    /// Options may also come from `.NAME.toml` in the current folder or one above it.
+    pub project_config: bool = false
+    /// `NAME foo` runs a program called `NAME-foo` when there is no command `foo`.
+    pub plugins: bool = false
+}
+
+/// A failure to tell the user about: what went wrong, what to do about it, and the exit code.
+@derive(Show, Eq)
+pub struct Fail {
+    pub what: str
+    pub hint: str = ""
+    pub code: u8 = 1
+}
+
+/// Ends the program without a word, for example after a message of its own.
+pub fn exit(code: u8) -> Fail { Fail { what: "", code } }
+
+/// Options most programs share. Put it in the root struct next to the commands and pass it to
+/// `apply` before anything else.
+@derive(cli.Command)
+pub struct Common {
+    /// Print results and errors as JSON
+    pub json: bool = false,
+    /// Print only results, warnings and errors
+    @cli.Command(short: "q", conflicts: "verbose")
+    pub quiet: bool = false,
+    /// Print more about what happens
+    @cli.Command(short: "v")
+    pub verbose: bool = false,
+    /// Answer every confirmation with yes
+    @cli.Command(short: "y")
+    pub yes: bool = false,
+    /// When to use colour
+    pub color: ColorWhen = ColorWhen.Auto,
+}
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum ColorWhen { Auto, Always, Never }
+
+pub fn apply(c: Common) needs { Term } {
+    let m = Term.mode()
+    m.json = c.json
+    m.quiet = c.quiet
+    m.verbose = c.verbose
+    m.yes = c.yes
+    if !(c.color is .Auto) { m.color = c.color is .Always; m.color_out = m.color }
+    Term.set_mode(m)
+}
+
+/// Runs the program: parses its command line as a `T`, hands it to `body`, and answers the exit
+/// code: 0, the code of the failure, or 2 for a command line it can't read.
+pub fn run<T: cli.Command>(app: App, body: |T| -> Result<(), Fail>) -> u8 needs { Sys } {
+    run_args<T>(app, std.os.args_bytes(), body)
+}
+
+/// The same for these arguments, without the program's name.
+pub fn run_args<T: cli.Command>(app: App, given: Vec<std.bytes.Bytes>, body: |T| -> Result<(), Fail>) -> u8 needs { Sys } {
+    let spec = cli.describe<T>(app.name)
+    if !app.version.is_empty() { spec = cli.with_version(move spec, "${app.name} ${app.version}") }
+    spec = cli.with_wrap(move spec, std.num.min<u64>(Term.size().1, 100))
+    let args = [a.clone() for a in given]
+    if special(app, spec, mut args) is .Some(code) { return code }
+    let m: cli.Matches = match (try match_all(app, spec, args)) {
+        .Ok(m) => m,
+        .Err(Stop.Usage { u }) => return refuse(move u),
+        .Err(Stop.Fail { f }) => return report(f),
+    }
+    let t: T = try { cli.Command.decode<T>(m, cli.ROOT_CMD)? } catch { u => return refuse(move u) }
+    let code: u8 = match body(t) { .Ok(_) => 0, .Err(f) => report(f) }
+    // Like other tools, say nothing when the reader, such as `head`, has seen enough.
+    if Term.out_failed() is .Some(e) { return if e.kind is .BrokenPipe { code } else { report(from_io(e)) } }
+    code
+}
+
+/// What comes before the normal command line: other programs, `help`, and what `vein` asks.
+priv fn special(app: App, spec: cli.Spec, mut args: Vec<std.bytes.Bytes>) -> Option<u8> needs { Sys } {
+    if args.is_empty() { return .None }
+    let first = args[0].to_str() ?? ""
+    if first.starts_with("--vein=") {
+        let what = first[7..first.len()].clone()
+        if what == "markdown" { Term.out(markdown(spec)); return .Some(0) }
+        if what == "man" { Term.out(man(spec, app)); return .Some(0) }
+        if what == "check" { for l in undocumented(spec) { Term.out("$l\n") }; return .Some(0) }
+    }
+    if first.is_empty() || first.starts_with("-") || spec.find_child(cli.ROOT_CMD, first).is_some() { return .None }
+    if first == "help" && !commands_of(spec, cli.ROOT_CMD).is_empty() {
+        args = args.slice(1, args.len())
+        args.push(bytes_of("--help"))
+        return .None
+    }
+    if app.plugins && !first.contains("/") {
+        if std.sys.which("${app.name}-$first", .AllowScripts) is .Some(path) {
+            let rest: Vec<str> = [path]
+            for i in 1..args.len() {
+                match (try args[i].to_str()) {
+                    .Ok(w) => rest.push(w.clone()),
+                    .Err(_) => return .Some(report(Fail { what: "argument $i is not valid text", code: 2 })),
+                }
+            }
+            return .Some(match (try run_program(rest)) { .Ok(code) => code, .Err(f) => report(f) })
+        }
+    }
+    .None
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes { let b = std.bytes.Bytes.new(); b.push_str(s); b }
+
+/// Prints help, a version or a refusal, and answers the exit code.
+priv fn refuse(move u: cli.Usage) -> u8 needs { Term } {
+    let code = u.code
+    let text = cli.show(move u)
+    if code == 0 { Term.out(if Term.mode().color_out { headings(text) } else { text }); return 0 }
+    if Term.mode().json { Term.err("${std.json.encode(Problem { error: one_line(text) })}\n") }
+    else { Term.err(if Term.mode().color { headings(text) } else { text }) }
+    code
+}
+
+priv fn one_line(text: str) -> str {
+    let l = if text.lines().len() > 0 { text.lines()[0].clone() } else { "" }
+    if l.starts_with("error: ") { l[7..l.len()].clone() } else { l }
+}
+
+/// Makes `Usage:`, `Options:` and `error:` stand out.
+priv fn headings(text: str) -> str {
+    let out = ""
+    for l in text.lines() {
+        let cut = l.find(":") ?? 0
+        let head = cut > 0 && !l.starts_with(" ") && (cut + 1 == l.len() || l.starts_with("Usage:") || l.starts_with("error:"))
+        if head { out.push(if l.starts_with("error:") { "\x1b[1;31m" } else { "\x1b[1m" }); out.push(l[0..cut + 1]); out.push("\x1b[0m"); out.push(l[cut + 1..l.len()]) }
+        else { out.push(l) }
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct Problem { error: str, hint: str = "" }
+
+/// Prints a failure and answers its exit code.
+pub fn report(f: Fail) -> u8 needs { Term } {
+    if Term.mode().json && !f.what.is_empty() { Term.err("${std.json.encode(Problem { error: f.what.clone(), hint: f.hint.clone() })}\n"); return f.code }
+    if !f.what.is_empty() { message("${paint("error:", RED)} ${f.what}") }
+    if !f.hint.is_empty() { message("  ${paint("try:", BOLD)} ${f.hint}") }
+    f.code
+}
+
+/// A file or program problem in words for the user.
+pub fn from_io(e: std.sys.IoError) -> Fail { Fail { what: "$e" } }

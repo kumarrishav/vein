@@ -1,0 +1,19 @@
+namespace vein.tool.tool_tests
+
+test "versions" {
+    assert vein.tool.next_version("0.1.9", "patch")? == "0.1.10"
+    assert vein.tool.next_version("0.1.9", "minor")? == "0.2.0"
+    assert vein.tool.next_version("0.1.9", "major")? == "1.0.0"
+    assert vein.tool.next_version("0.1.0", "v0.1.0")? == "0.1.0"
+    for bad in ["0.0.9", "1.2", "1.02.0", "x", "1.2.3-rc", ""] { assert (try vein.tool.next_version("0.1.0", bad)) is .Err(_) }
+}
+
+test "names" {
+    for good in ["hello", "my-tool", "a2"] { assert vein.tool.bad_name(good) == "" }
+    for bad in ["", "Hello", "2a", "a_b", "a--b", "a-", "../x", "vein"] { assert vein.tool.bad_name(bad) != "" }
+}
+
+test "what stands in quotes" {
+    assert vein.tool.quoted("a version: \"1.2.3\" b", "version: \"") == "1.2.3"
+    assert vein.tool.quoted("nothing", "version: \"") == ""
+}

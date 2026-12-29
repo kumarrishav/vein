@@ -1,0 +1,201 @@
+/// Questions. They appear on standard error, so results can still be piped. Where nobody can
+/// answer, such as in CI, they fail at once instead of waiting.
+namespace vein
+
+/// Extras for `ask`. `check` answers what is wrong with the text, or nothing.
+pub struct Asking {
+    pub default: str = ""
+    pub optional: bool = false
+    pub check: fn(str) -> str = anything()
+}
+
+priv fn anything() -> fn(str) -> str { { _t => "" } }
+
+priv fn ready(question: str) needs { Term } fails { Fail } {
+    if Term.interactive() && !Term.mode().json { return }
+    fail Fail { what: "cannot ask \"$question\" here: no terminal to answer in", hint: "pass it on the command line; --help shows how", code: 2 }
+}
+
+priv fn cancelled() -> Fail { Fail { what: "cancelled", code: 130 } }
+
+/// Replaces the `old` lines drawn before with `lines`; answers how many there are now.
+priv fn redraw(old: u64, lines: Vec<str>) -> u64 needs { Term } {
+    let w = Term.size().1
+    let out = "\r"
+    if old > 1 { out.push("\x1b[${old - 1}A") }
+    out.push("\x1b[J")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\r\n") }
+        let l = if width(lines[i]) >= w { fit(lines[i], w - 1) } else { lines[i].clone() }
+        out.push(if Term.mode().color { l } else { plain(l) })
+    }
+    Term.err(out)
+    lines.len()
+}
+
+/// Leaves one line behind that says what was answered.
+priv fn settle(old: u64, question: str, answer: str) needs { Term } {
+    let _ = redraw(old, ["${paint("✓", GREEN)} $question ${paint(answer.replace("\n", " "), CYAN)}"])
+    Term.err("\r\n")
+}
+
+priv fn wrong(text: str) -> str { "  ${paint(text, RED)}" }
+
+/// Asks for a line of text.
+pub fn ask(question: str, more: Asking = Asking {}) -> str needs { Term } fails { Fail } {
+    if Term.mode().yes && !more.default.is_empty() { return more.default.clone() }
+    let problem = ""
+    let typed = ""
+    loop {
+        typed = one_line_of(question, more.default, more.optional, false, problem, typed)?
+        problem = (more.check)(typed).clone()
+        if problem.is_empty() { settle(1, question, typed); return typed }
+    }
+}
+
+/// Asks for a line of text and shows only dots.
+pub fn password(question: str) -> str needs { Term } fails { Fail } {
+    let text = one_line_of(question, "", false, true, "", "")?
+    settle(1, question, "••••")
+    text
+}
+
+/// Asks until the answer reads as a `T`: a number, or one of your own `cli.Value` types.
+pub fn ask_as<T: cli.Value>(question: str, more: Asking = Asking {}) -> T needs { Term } fails { Fail } {
+    let problem = ""
+    let typed = ""
+    loop {
+        typed = one_line_of(question, more.default, more.optional, false, problem, typed)?
+        problem = (more.check)(typed).clone()
+        if !problem.is_empty() { continue }
+        match (try cli.Value.read<T>([typed.clone()])) {
+            .Ok(v) => { settle(1, question, typed); return v },
+            .Err(e) => { problem = if e.detail.is_empty() { "expected ${e.expected}" } else { e.detail.clone() } },
+        }
+    }
+}
+
+/// Reads one line. It starts with `typed` and shows `problem` below; the caller settles it.
+priv fn one_line_of(question: str, default: str, optional: bool, secret: bool, problem: str, typed: str) -> str needs { Term } fails { Fail } {
+    ready(question)?
+    Term.raw(true)
+    defer Term.raw(false)
+    let text: Vec<str> = [std.text.from_scalar(c) for c in typed.chars()]
+    let at = text.len()
+    let got = ""
+    let bad = problem.clone()
+    let drawn: u64 = 0
+    loop {
+        let head = "${paint("?", CYAN)} $question "
+        let shown = if secret { [ "•" for _c in text ] } else { text.clone() }
+        // A long answer scrolls: the part that ends at the cursor stays in sight.
+        let room = std.num.max<u64>(Term.size().1, width(head) + 12) - width(head) - 2
+        let from: u64 = 0
+        while width(std.text.join(shown.slice(from, at), "")) > room { from += 1 }
+        let line = head.clone()
+        line.push(if text.is_empty() && !default.is_empty() { paint(default, DIM) } else { std.text.join(shown.slice(from, shown.len()), "") })
+        let lines: Vec<str> = [line]
+        if !bad.is_empty() { lines.push(wrong(bad)) }
+        drawn = redraw(drawn, lines)
+        // Back to the first line, at the cursor.
+        if lines.len() > 1 { Term.err("\x1b[${lines.len() - 1}A") }
+        Term.err("\r\x1b[${width(head) + width(std.text.join(shown.slice(from, at), ""))}C")
+        drawn = 1
+        match Term.key() {
+            .Char { text: c } => { text = put_in(text, at, c); at += 1 },
+            .Backspace => if at > 0 { at -= 1; text = take_out(text, at) },
+            .Delete => if at < text.len() { text = take_out(text, at) },
+            .Left => if at > 0 { at -= 1 },
+            .Right => if at < text.len() { at += 1 },
+            .Home => at = 0,
+            .End => at = text.len(),
+            .Cancel | .Escape => { let _ = redraw(1, ["${paint("✗", RED)} $question"]); Term.err("\r\n"); fail cancelled() },
+            .Enter => {
+                got = if text.is_empty() { default.clone() } else { std.text.join(text, "") }
+                if got.trim().is_empty() && !optional { bad = "please type something"; continue }
+                break
+            },
+            _ => (),
+        }
+        bad = ""
+    }
+    got
+}
+
+priv fn put_in(t: Vec<str>, at: u64, c: str) -> Vec<str> { let o = t.slice(0, at); o.push(c.clone()); for x in t.slice(at, t.len()) { o.push(x.clone()) }; o }
+priv fn take_out(t: Vec<str>, at: u64) -> Vec<str> { let o = t.slice(0, at); for x in t.slice(at + 1, t.len()) { o.push(x.clone()) }; o }
+
+/// Asks a yes or no question. `--yes` answers it with yes.
+pub fn confirm(question: str, default: bool = false) -> bool needs { Term } fails { Fail } {
+    if Term.mode().yes { return true }
+    ready(question)?
+    Term.raw(true)
+    defer Term.raw(false)
+    let _ = redraw(1, ["${paint("?", CYAN)} $question ${paint(if default { "(Y/n)" } else { "(y/N)" }, DIM)} "])
+    loop {
+        let answer: Option<bool> = match Term.key() {
+            .Char { text } => if text == "y" || text == "Y" { .Some(true) } else if text == "n" || text == "N" { .Some(false) } else { .None },
+            .Enter => .Some(default),
+            .Cancel | .Escape => { let _ = redraw(1, ["${paint("✗", RED)} $question"]); Term.err("\r\n"); fail cancelled() },
+            _ => .None,
+        }
+        if answer is .Some(yes) { settle(1, question, if yes { "yes" } else { "no" }); return yes }
+    }
+}
+
+/// Asks for one of `choices` and answers its position. Typing narrows the list.
+pub fn select(question: str, choices: Vec<str>) -> u64 needs { Term } fails { Fail } { pick(question, choices, false)?[0] }
+
+/// Asks for any number of `choices` and answers their positions. Space marks one.
+pub fn select_many(question: str, choices: Vec<str>) -> Vec<u64> needs { Term } fails { Fail } { pick(question, choices, true)? }
+
+/// Asks for one of the values of `T`, such as an enum that derives `cli.Value`.
+pub fn choose<T: cli.Value>(question: str) -> T needs { Term } fails { Fail } {
+    let all = cli.Value.choices<T>()
+    let i = select(question, all)?
+    try { cli.Value.read<T>([all[i].clone()])? } catch { e => fail Fail { what: "expected ${e.expected}" } }
+}
+
+priv fn pick(question: str, choices: Vec<str>, many: bool) -> Vec<u64> needs { Term } fails { Fail } {
+    if choices.is_empty() { fail Fail { what: "nothing to choose from for \"$question\"" } }
+    ready(question)?
+    Term.raw(true)
+    defer Term.raw(false)
+    let marked = [false for _c in choices]
+    let filter = ""
+    let at: u64 = 0
+    let drawn: u64 = 0
+    loop {
+        let want = filter.lower()
+        let seen: Vec<u64> = [i for i in 0..choices.len() if choices[i].lower().contains(want)]
+        if at >= seen.len() { at = if seen.is_empty() { 0 } else { seen.len() - 1 } }
+        let page = std.num.clamp<u64>(Term.size().0, 6, 14) - 4
+        let top = if at >= page { at + 1 - page } else { 0 }
+        let help = if many { "space marks, enter accepts" } else { "type to filter" }
+        let lines: Vec<str> = ["${paint("?", CYAN)} $question ${if filter.is_empty() { paint(help, DIM) } else { filter.clone() }}"]
+        for n in top..std.num.min<u64>(seen.len(), top + page) {
+            let box = if !many { "" } else if marked[seen[n]] { "◉ " } else { "○ " }
+            let l = "$box${choices[seen[n]].replace("\n", " ")}"
+            lines.push(if n == at { "${paint("❯", CYAN)} ${paint(l, CYAN)}" } else { "  $l" })
+        }
+        if seen.is_empty() { lines.push(paint("  nothing matches", DIM)) }
+        else if seen.len() > page { lines.push(paint("  ${at + 1} of ${seen.len()}", DIM)) }
+        drawn = redraw(drawn, lines)
+        match Term.key() {
+            .Up => at = if at > 0 { at - 1 } else if seen.is_empty() { 0 } else { seen.len() - 1 },
+            .Down | .Tab => at = if at + 1 < seen.len() { at + 1 } else { 0 },
+            .Home => at = 0,
+            .End => at = std.num.max<u64>(seen.len(), 1) - 1,
+            .Backspace => { let cs = filter.chars(); let all: Vec<str> = []; for c in cs { let s = ""; s.push_char(c); all.push(s) }; if !all.is_empty() { all.truncate(all.len() - 1) }; filter = std.text.join(all, "") },
+            .Char { text } => if many && text == " " { if !seen.is_empty() { marked[seen[at]] = !marked[seen[at]] } } else { filter.push(text); at = 0 },
+            .Cancel | .Escape => { let _ = redraw(drawn, ["${paint("✗", RED)} $question"]); Term.err("\r\n"); fail cancelled() },
+            .Enter => {
+                if !many && seen.is_empty() { continue }
+                let got: Vec<u64> = if many { [i for i in 0..choices.len() if marked[i]] } else { [seen[at]] }
+                settle(drawn, question, if got.is_empty() { "none" } else { std.text.join([choices[i].clone() for i in got], ", ") })
+                return got
+            },
+            _ => (),
+        }
+    }
+}

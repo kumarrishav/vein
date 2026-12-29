@@ -1,0 +1,33 @@
+/// A filter without commands: reads files or a pipe, and answers people or programs.
+///
+///     cat notes.txt | count
+///     count README.md LICENSE --json
+namespace count
+
+const APP: vein.App = vein.App { name: "count", version: "0.1.0" }
+
+/// Counts lines, words and characters
+@derive(cli.Command)
+pub struct Args {
+    common: vein.Common,
+    /// Files to read; standard input when left out
+    @cli.Command(positional: true)
+    files: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct Counted { name: str, lines: u64, words: u64, characters: u64 }
+
+pub fn counted(name: str, text: str) -> Counted {
+    Counted { name: name.clone(), lines: text.lines().len(), words: std.text.split_whitespace(text).len(), characters: [c for c in text.chars()].len() }
+}
+
+pub fn act(a: Args) needs { vein.Sys, std.sys.Stdio } fails { vein.Fail } {
+    vein.apply(a.common)
+    let all: Vec<Counted> = []
+    if a.files.is_empty() { all.push(counted("-", vein.read_input()?)) }
+    for f in a.files { all.push(counted(f, vein.read(f)?)) }
+    vein.result(all, std.text.join(["${c.name}: ${c.lines} lines, ${c.words} words, ${c.characters} characters" for c in all], "\n"))
+}
+
+pub fn main() -> u8 { provide { vein.Host } { vein.run<Args>(APP) { a => try act(a) } } }

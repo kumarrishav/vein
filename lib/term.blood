@@ -1,0 +1,160 @@
+/// The terminal as commands see it: results on standard output, everything meant for the person
+/// at the keyboard on standard error, and single keys in. Prompts and messages use only this.
+namespace vein
+
+/// How this run talks to its user.
+@derive(Copy)
+pub struct Mode {
+    /// Styled messages on standard error.
+    pub color: bool = false
+    /// Styled results on standard output.
+    pub color_out: bool = false
+    /// Results and errors are JSON.
+    pub json: bool = false
+    /// Only results, warnings and errors.
+    pub quiet: bool = false
+    /// Also what `detail` says.
+    pub verbose: bool = false
+    /// Every `confirm` is answered with yes.
+    pub yes: bool = false
+}
+
+/// One key press.
+@derive(Eq, Show)
+pub enum Key { Char { text: str }, Enter, Tab, Backspace, Delete, Up, Down, Left, Right, Home, End, Escape, Cancel, Other }
+
+pub service Term default Term.Live {
+    /// Remembers the first failure for `out_failed`, so that commands can print without `?`.
+    fn out(text: str);
+    /// Why standard output could not be written, if it couldn't.
+    fn out_failed() -> Option<std.sys.IoError>;
+    fn err(text: str);
+    /// Somebody can see a prompt and answer it.
+    fn interactive() -> bool;
+    /// Standard output is a terminal.
+    fn out_is_tty() -> bool;
+    /// Rows and columns.
+    fn size() -> (u64, u64);
+    /// Keys arrive one by one and unechoed until it is turned off again.
+    fn raw(on: bool);
+    /// Waits for a key. The end of input counts as cancelling.
+    fn key() -> Key;
+    fn mode() -> Mode;
+    fn set_mode(m: Mode);
+}
+
+priv struct Live {
+    mode: Option<Mode> = .None
+    saved: Option<std.sys.TtyMode> = .None
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    failed: Option<std.sys.IoError> = .None
+}
+
+pub layer Term.Live: Term needs { std.sys.Stdio, std.sys.Tty, std.sys.Env } {
+    let state: std.sync.Shared<std.sync.Mutex<Live>> = std.sync.Shared.new_mutex<Live>(Live {})
+    fn out(text: str) {
+        let broken = state.with_mutex { mut s => s.failed.is_some() }
+        if broken { return }
+        match (try std.sys.Stdio.write_out_no_sigpipe(text)) { .Ok(_) => (), .Err(e) => state.with_mutex { mut s => s.failed = .Some(e.clone()) } }
+    }
+    fn out_failed() -> Option<std.sys.IoError> { state.with_mutex { mut s => s.failed.clone() } }
+    fn err(text: str) { let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(text) }
+    fn interactive() -> bool { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(2) }
+    fn out_is_tty() -> bool { std.sys.Stdio.is_tty(1) }
+    fn size() -> (u64, u64) { read_size() }
+    fn raw(on: bool) {
+        let fd = std.os.from_raw(0)
+        if on {
+            let old: Option<std.sys.TtyMode> = try { Option.Some(std.sys.Tty.raw_mode(fd)?) } catch { std.sys.IoError { .. } => Option.None }
+            state.with_mutex { mut s => s.saved = old }
+        } else {
+            let old = state.with_mutex { mut s => std.mem.take(mut s.saved) }
+            if old is .Some(m) { let _ = try std.sys.Tty.restore(fd, m) }
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+    fn key() -> Key {
+        loop {
+            let k = state.with_mutex { mut s => take_key(mut s.pending, false) }
+            if k is .Some(x) { return x.clone() }
+            let more = std.bytes.Bytes.new()
+            let n = std.sys.Stdio.read_in_max(mut more, 256) ?? 0
+            // Nothing more comes: a lone escape is the key itself.
+            if n == 0 { return state.with_mutex { mut s => take_key(mut s.pending, true) } ?? .Cancel }
+            let k2 = state.with_mutex { mut s => s.pending.push_bytes(more.view_of()); take_key(mut s.pending, more.len() == 1) }
+            if k2 is .Some(x) { return x.clone() }
+        }
+    }
+    fn mode() -> Mode {
+        let known = state.with_mutex { mut s => s.mode }
+        if known is .Some(m) { return m }
+        let m = Mode { color: wants_color(2), color_out: wants_color(1) }
+        state.with_mutex { mut s => s.mode = .Some(m) }
+        m
+    }
+    fn set_mode(m: Mode) { state.with_mutex { mut s => s.mode = .Some(m) } }
+}
+
+priv fn read_size() -> (u64, u64) needs { std.sys.Tty } {
+    let fd = std.os.from_raw(2)
+    let got: Option<std.sys.Winsize> = try { Option.Some(std.sys.Tty.winsize(fd)?) } catch { std.sys.IoError { .. } => Option.None }
+    let _ = std.os.into_raw(move fd)
+    if got is .Some(w) { if w.cols > 0 && w.rows > 0 { return (w.rows.to_u64(), w.cols.to_u64()) } }
+    (24, 80)
+}
+
+priv fn is_set(name: str) -> bool needs { std.sys.Env } { let v = std.sys.Env.var(name) ?? ""; !v.is_empty() && v != "0" }
+
+/// The usual rules: `NO_COLOR` wins, then `FORCE_COLOR`, then whether it is a terminal.
+priv fn wants_color(fd: i32) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !(std.sys.Env.var("NO_COLOR") ?? "").is_empty() { return false }
+    if is_set("FORCE_COLOR") || is_set("CLICOLOR_FORCE") { return true }
+    std.sys.Env.var("TERM") != .Some("dumb") && std.sys.Stdio.is_tty(fd)
+}
+
+/// The first whole key of `b`, removed from it. `ended`: no more bytes belong to it.
+priv fn take_key(mut b: std.bytes.Bytes, ended: bool) -> Option<Key> {
+    if b.len() == 0 { return .None }
+    let c = b.byte(0)
+    let (n, k): (u64, Key) = if c == 27 {
+        if b.len() == 1 { if !ended { return .None }; (1, .Escape) }
+        else if b.byte(1) == '[' || b.byte(1) == 'O' {
+            let i: u64 = 2
+            while i < b.len() && (b.byte(i) < 64 || b.byte(i) > 126) { i += 1 }
+            if i >= b.len() { if !ended { return .None }; (b.len(), .Other) }
+            else {
+                (i + 1, match b.byte(i) {
+                    'A' => .Up, 'B' => .Down, 'C' => .Right, 'D' => .Left, 'H' => .Home, 'F' => .End,
+                    '~' => if b.byte(2) == '3' { .Delete } else if b.byte(2) == '1' || b.byte(2) == '7' { .Home } else if b.byte(2) == '4' || b.byte(2) == '8' { .End } else { .Other },
+                    _ => .Other,
+                })
+            }
+        } else { (1, .Escape) }
+    } else if c == 13 || c == 10 { (1, .Enter) }
+    else if c == 9 { (1, .Tab) }
+    else if c == 127 || c == 8 { (1, .Backspace) }
+    else if c == 3 || c == 4 { (1, .Cancel) }
+    else if c == 1 { (1, .Home) }
+    else if c == 5 { (1, .End) }
+    else if c < 32 { (1, .Other) }
+    else {
+        let want: u64 = if c < 128 { 1 } else if c < 224 { 2 } else if c < 240 { 3 } else { 4 }
+        if b.len() < want { if !ended { return .None }; (b.len(), .Other) }
+        else { (want, match (try std.text.from_utf8_slice(b.view_range(0, want))) { .Ok(t) => .Char { text: t }, .Err(_) => .Other }) }
+    }
+    let left = b.len() - n
+    b.copy_within(0, n, left)
+    b.truncate(left)
+    .Some(k)
+}
+
+test "keys are found in what a terminal sends" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("aé\x1b[A\x1b[3~\r\x7f\x03")
+    let got: Vec<Key> = []
+    while take_key(mut b, false) is .Some(k) { got.push(k.clone()) }
+    assert got == [Key.Char { text: "a" }, Key.Char { text: "é" }, .Up, .Delete, .Enter, .Backspace, .Cancel]
+    b.push_byte(27)
+    assert take_key(mut b, false) is .None
+    assert take_key(mut b, true) == .Some(Key.Escape)
+}

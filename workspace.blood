@@ -1,0 +1,1 @@
+Workspace { members: ["lib", "tool", "examples/todo", "examples/deploy", "examples/count"], toolchain: "0.0.26" }

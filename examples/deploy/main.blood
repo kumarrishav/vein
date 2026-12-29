@@ -1,0 +1,65 @@
+/// A deployment that only pretends: every kind of question, steps, progress, and defaults from
+/// the project's `.deploy.toml` and the environment.
+///
+///     deploy up                       asks for everything
+///     deploy up --to staging --yes    asks for nothing, as in CI
+namespace deploy
+
+const APP: vein.App = vein.App { name: "deploy", version: "0.1.0", config: true, project_config: true, plugins: true }
+
+/// Pretends to deploy things
+@derive(cli.Command)
+pub struct Args { common: vein.Common, cmd: Cmd }
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum Place { Staging, Production }
+
+@derive(cli.Command)
+pub enum Cmd {
+    /// Deploy the services
+    Up {
+        /// Where to; asks when left out
+        to: Option<Place> = .None,
+        /// A service, any number of times; asks when left out
+        service: Vec<str> = [],
+        /// How many copies of each
+        @cli.Command(short: "n", env: "DEPLOY_COPIES")
+        copies: u64 = 2,
+    },
+    /// Write a .deploy.toml by answering questions
+    Init,
+}
+
+priv fn services() -> Vec<str> { ["api", "web", "worker"] }
+
+pub fn act(a: Args) needs { vein.Sys } fails { vein.Fail } {
+    vein.apply(a.common)
+    match a.cmd {
+        .Up { to, service, copies } => {
+            let place = match to { .Some(p) => p, .None => vein.choose<Place>("Deploy to?")? }
+            let all = services()
+            let chosen = if service.is_empty() { [all[i].clone() for i in vein.select_many("Which services?", all)?] } else { service.clone() }
+            for s in chosen { if !all.contains(s) { fail vein.Fail { what: "there is no service \"$s\"", hint: "deploy up --service ${all[0]}", code: 2 } } }
+            if chosen.is_empty() { fail vein.Fail { what: "nothing was chosen" } }
+            if place == .Production && !vein.confirm("Really deploy to production?")? { fail vein.exit(1) }
+
+            let _ = vein.step("Check the services") { => pause() }?
+            let bar = vein.progress("Copying", chosen.len() * copies)
+            for _s in chosen { for _n in 0u64..copies { let _ = pause()?; bar.tick(1) } }
+            bar.finish()
+            vein.detail("$copies copies of each")
+            vein.table(["Service", "Copies"], [[s.clone(), "$copies"] for s in chosen])
+            vein.ok("Deployed")
+        },
+        .Init => {
+            let copies = vein.ask_as<u64>("How many copies?", default: "2")?
+            vein.write(".deploy.toml", "[up]\ncopies = $copies\n")?
+            vein.ok("Wrote .deploy.toml")
+        },
+    }
+}
+
+/// Stands in for real work.
+priv fn pause() -> Result<str, vein.Fail> needs { vein.Sys } { try vein.output(["sleep", "0.1"]) }
+
+pub fn main() -> u8 { provide { vein.Host } { vein.run<Args>(APP) { a => try act(a) } } }

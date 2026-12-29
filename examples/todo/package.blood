@@ -1,0 +1,6 @@
+Package {
+    name: "todo"
+    version: "0.1.0"
+    entry: "todo.main"
+    deps: [Dep { name: "vein", caps: [.Env, .Fs, .Process, .Stdio, .Tty] }]
+}

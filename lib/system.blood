@@ -1,0 +1,99 @@
+/// Files and other programs, with failures already worded for the user.
+namespace vein
+
+pub fn read(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { path: p, kind } => fail from_io(std.sys.IoError { path: p, kind }),
+        std.Malformed { .. } => fail Fail { what: "$path is not UTF-8 text" },
+    }
+}
+
+/// Writes a file and the folders above it. Whoever reads it meanwhile sees the old or the new
+/// text, never half of it.
+pub fn write(path: str, text: str) needs { std.sys.Fs } fails { Fail } {
+    try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.Fs.write_atomic(path, text)?
+    } catch { e => fail from_io(e) }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// All of standard input, for `NAME < file` and pipes.
+pub fn read_input() -> str needs { std.sys.Stdio } fails { Fail } {
+    let all = std.bytes.Bytes.new()
+    loop {
+        let n = try { std.sys.Stdio.read_in(mut all)? } catch { e => fail from_io(e) }
+        if n == 0 { break }
+    }
+    try { all.to_str()? } catch { std.Malformed { .. } => fail Fail { what: "standard input is not UTF-8 text" } }
+}
+
+priv fn command(argv: Vec<str>, cwd: str, how: std.sys.Stream) -> std.sys.Command {
+    std.sys.Command { program: argv[0].clone(), args: argv.slice(1, argv.len()), cwd: cwd.clone(), stdout: how.clone(), stderr: how.clone(), timeout_ns: 0 }
+}
+
+priv fn start(cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Process } fails { Fail } {
+    try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { path, kind } => fail (if kind is .NotFound { Fail { what: "${cmd.program} is not installed", code: 127 } } else { from_io(std.sys.IoError { path, kind }) }),
+    }
+}
+
+priv fn code_of(e: std.sys.Exit) -> u8 { match e { .Code { code } => code, .Signal { number } => 128 + number % 128, .Unknown => 1 } }
+
+/// Runs a program and answers what it printed, without the line end. Words are passed as they
+/// are; no shell looks at them.
+pub fn output(argv: Vec<str>, cwd: str = "") -> str needs { std.sys.Process } fails { Fail } {
+    let o = start(command(argv, cwd, .Capture))?
+    let code = code_of(o.status)
+    if code != 0 { fail Fail { what: "${argv[0]} failed: ${if o.stderr.trim().is_empty() { "exit code $code" } else { o.stderr.trim() }}" } }
+    o.stdout.trim_end()
+}
+
+/// Runs a program in this terminal and answers its exit code.
+pub fn run_program(argv: Vec<str>, cwd: str = "") -> u8 needs { std.sys.Process } fails { Fail } {
+    code_of(start(command(argv, cwd, .Inherit))?.status)
+}
+
+/// Lets the user edit `text` in `$VISUAL` or `$EDITOR`.
+pub fn edit(text: str, name: str = "text.txt") -> str needs { Sys } fails { Fail } {
+    ready("edit $name")?
+    let editor = setting("VISUAL", setting("EDITOR", "vi"))
+    let dir = output(["mktemp", "-d"])?
+    let file = "$dir/$name"
+    defer remove_dir(dir)
+    write(file, text)?
+    // The variable may hold arguments, as in `code --wait`.
+    let code = run_program(["sh", "-c", "$editor \"$$1\"", "sh", file.clone()])?
+    if code != 0 { fail Fail { what: "the editor ended with code $code; nothing was changed" } }
+    read(file)?
+}
+
+/// An environment variable; an empty one counts as not set.
+priv fn setting(name: str, otherwise: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(name) ?? ""
+    if v.trim().is_empty() { otherwise.clone() } else { v }
+}
+
+priv fn remove_dir(dir: str) needs { std.sys.Fs } { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+
+/// Shows a long result in `$PAGER`, or `less`, when it doesn't fit on the screen.
+pub fn page(text: str) needs { Sys } {
+    if !Term.out_is_tty() || text.lines().len() < Term.size().0 { print(ended(text)); return }
+    let pager = setting("PAGER", "less -FRX")
+    let shown = try {
+        let dir = output(["mktemp", "-d"])?
+        defer remove_dir(dir)
+        write("$dir/page", if Term.mode().color_out { text.clone() } else { plain(text) })?
+        run_program(["sh", "-c", "$pager < \"$$1\"", "sh", "$dir/page"])? == 0
+    } catch { Fail { .. } => false }
+    if !shown { print(ended(text)) }
+}
+
+priv fn ended(text: str) -> str { if text.ends_with("\n") || text.is_empty() { text.clone() } else { "$text\n" } }
+
+/// Opens a web page or a file the way a click would.
+pub fn open(what: str) needs { std.sys.Process } fails { Fail } {
+    let _ = output([if std.os.target() is .MacOs { "open" } else { "xdg-open" }, what.clone()])?
+}

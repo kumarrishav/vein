@@ -1,0 +1,226 @@
+/// Options from configuration files and the environment, below what the user typed.
+///
+/// `std.cli` knows only the command line and `env:` options. Values from files become words on
+/// the command line, so they are read, checked and refused exactly like typed ones.
+namespace vein
+
+/// Why a command line was not matched.
+priv enum Stop { Usage { u: cli.Usage }, Fail { f: Fail } }
+
+/// An option as help shows it, which is the one place `std.cli` lets others read all of this.
+pub struct Opt {
+    pub long: str
+    pub takes: bool = false
+    pub negatable: bool = false
+    pub env: str = ""
+    pub help: str = ""
+    pub hidden: bool = false
+}
+
+pub fn options_of(spec: cli.Spec, cmd: cli.CmdId) -> Vec<Opt> {
+    let wide = cli.with_wrap(spec.clone(), 0)
+    let plain = cli.help(wide, cmd, .Long)
+    let out: Vec<Opt> = []
+    for line in cli.help(wide, cmd, .All).lines() {
+        if !line.starts_with("  ") { continue }
+        let row = line.trim()
+        if !row.starts_with("-") { continue }
+        let gap = row.find("  ") ?? row.len()
+        let left = row[0..gap].clone()
+        let o = Opt { long: "", help: row[gap..row.len()].trim(), hidden: !plain.contains(line) }
+        for w in left.replace(",", " ").split(" ") {
+            if w.starts_with("--[no-]") { o.long = w[7..w.len()].clone(); o.negatable = true }
+            else if w.starts_with("--") && o.long.is_empty() { o.long = w[2..w.len()].clone() }
+            else if w.starts_with("<") || w.starts_with("[<") { o.takes = true }
+        }
+        if o.long.contains("[") { o.long = o.long[0..o.long.find("[") ?? 0].clone(); o.takes = true }
+        if o.help.contains("[env: ") {
+            let at = o.help.find("[env: ") ?? 0
+            let rest = o.help[at + 6..o.help.len()].clone()
+            o.env = rest[0..rest.find("]") ?? 0].clone()
+        }
+        if o.long != "help" && o.long != "version" && !o.long.is_empty() { out.push(o) }
+    }
+    out
+}
+
+pub fn commands_of(spec: cli.Spec, cmd: cli.CmdId) -> Vec<(str, cli.CmdId)> {
+    let out: Vec<(str, cli.CmdId)> = []
+    for c in spec.cmds {
+        if spec.find_child(cmd, c.name) is .Some(id) {
+            let known = false
+            for o in out { if o.1 == id { known = true } }
+            if !known { out.push((c.name.clone(), id)) }
+        }
+    }
+    out
+}
+
+/// Where the user's configuration of `app` lives.
+pub fn config_file(app: App) -> str needs { std.sys.Env } {
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let base = if xdg.is_empty() { "${std.sys.Env.var("HOME") ?? ""}/.config" } else { xdg }
+    "$base/${app.name}/config.toml"
+}
+
+/// The nearest `.NAME.toml`, from the current folder up to the home or root folder.
+priv fn project_file(app: App) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let at = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return .None }
+    let home = std.sys.Env.var("HOME") ?? "/"
+    loop {
+        let f = std.path.join(at, ".${app.name}.toml")
+        if std.sys.Fs.exists(f) ?? false { return .Some(f) }
+        if at == home || at == "/" { return .None }
+        at = std.path.parent(at) ?? "/"
+    }
+}
+
+/// A value from a file or the environment on its way to the command line.
+priv struct Extra { key: str, words: Vec<str>, file: str = "" }
+
+priv fn read_file(file: str, spec: cli.Spec, route: Vec<(str, cli.CmdId)>, project: bool, mut into: Vec<Extra>) needs { std.sys.Fs } fails { Fail } {
+    let text = try { std.sys.Fs.read_text(file)? } catch {
+        std.sys.IoError { path, kind } => fail from_io(std.sys.IoError { path, kind }),
+        std.Malformed { .. } => fail Fail { what: "$file is not UTF-8 text", code: 2 },
+    }
+    let doc = try { toml.parse(text)? } catch { e => fail Fail { what: "$file, line ${e.line}: ${e.msg}", code: 2 } }
+    read_table(doc, file, spec, cli.ROOT_CMD, "", route, 0, project, mut into)?
+}
+
+/// `route[depth]` is the command being entered at this level, if it is on the way.
+priv fn read_table(doc: toml.Value, file: str, spec: cli.Spec, cmd: cli.CmdId, place: str, route: Vec<(str, cli.CmdId)>, depth: u64, project: bool, mut into: Vec<Extra>) fails { Fail } {
+    let .Table(entries) = doc else { return }
+    let known: Vec<Opt> = options_of(spec, cmd)
+    // Options of the commands on the way may stand at the top.
+    if depth == 0 { for r in route { for o in options_of(spec, r.1) { known.push(o.clone()) } } }
+    for e in entries {
+        if e.value is .Table(_) {
+            let .Some(child) = spec.find_child(cmd, e.key) else { fail Fail { what: "$file: there is no command \"${e.key}\"", code: 2 } }
+            if depth < route.len() && route[depth].1 == child { read_table(e.value, file, spec, child, "$place${e.key}.", route, depth + 1, project, mut into)? }
+            continue
+        }
+        let hit: Option<Opt> = .None
+        for o in known { if o.long == e.key { hit = .Some(o.clone()) } }
+        let .Some(o) = hit else {
+            // At the top it may be meant for another command.
+            if depth == 0 && somewhere(spec, cli.ROOT_CMD, e.key) { continue }
+            fail Fail { what: "$file: there is no option \"$place${e.key}\"", hint: "see the options with --help", code: 2 }
+        }
+        // A folder somebody else wrote must not agree to things on the user's behalf.
+        if project && o.long == "yes" { continue }
+        let words: Vec<str> = []
+        match e.value {
+            .Bool(on) => if o.takes { words.push("--${o.long}=$on") } else if on { words.push("--${o.long}") } else if o.negatable { words.push("--no-${o.long}") },
+            .Array(items) => for i in items { words.push("--${o.long}=${scalar(i)}") },
+            v => words.push("--${o.long}=${scalar(v)}"),
+        }
+        into.retain { x => x.key != o.long }
+        into.push(Extra { key: o.long.clone(), words, file: file.clone() })
+    }
+}
+
+priv fn somewhere(spec: cli.Spec, cmd: cli.CmdId, long: str) -> bool {
+    for o in options_of(spec, cmd) { if o.long == long { return true } }
+    for c in commands_of(spec, cmd) { if somewhere(spec, c.1, long) { return true } }
+    false
+}
+
+priv fn scalar(v: toml.Value) -> str {
+    match v { .Str(s) => s.clone(), .Int(n) => "$n", .Float(f) => "$f", .Bool(b) => "$b", .DateTime { raw, .. } => raw.clone(), _ => "" }
+}
+
+/// The commands named in `args`, and the position after the last of them.
+priv fn route_of(spec: cli.Spec, args: Vec<std.bytes.Bytes>) -> (Vec<(str, cli.CmdId)>, u64) {
+    let route: Vec<(str, cli.CmdId)> = []
+    let end: u64 = 0
+    let cmd = cli.ROOT_CMD
+    let skip = false
+    for i in 0..args.len() {
+        let a = args[i].to_str() ?? ""
+        if skip { skip = false; continue }
+        if a == "--" { break }
+        if a.starts_with("-") {
+            // The next word is this option's value, even if a command has the same name.
+            skip = !a.contains("=") && wants_value(spec, route, a)
+            continue
+        }
+        if spec.find_child(cmd, a) is .Some(c) { route.push((a.clone(), c)); cmd = c; end = i + 1 }
+    }
+    (route, end)
+}
+
+/// Whether the option `a` takes the word after it.
+priv fn wants_value(spec: cli.Spec, route: Vec<(str, cli.CmdId)>, a: str) -> bool {
+    let words = [r.0.clone() for r in route]
+    words.push(a.clone())
+    match (try cli.matches(spec.clone(), words)) { .Ok(_) => false, .Err(u) => u.kind is .Error { err: cli.ParseError.MissingValue { .. } } }
+}
+
+/// The options typed on the command line, by id.
+priv fn typed(spec: cli.Spec, route: Vec<(str, cli.CmdId)>, args: Vec<std.bytes.Bytes>) -> Vec<cli.ArgId> {
+    let out: Vec<cli.ArgId> = []
+    let skip = false
+    let find: Vec<cli.CmdId> = [cli.ROOT_CMD]
+    for r in route { find.push(r.1) }
+    for b in args {
+        let a = b.to_str() ?? ""
+        if skip { skip = false; continue }
+        if a == "--" { break }
+        if !a.starts_with("-") || a.len() < 2 { continue }
+        skip = !a.contains("=") && wants_value(spec, route, a)
+        let spellings: Vec<str> = []
+        if a.starts_with("--") {
+            let name = a[0..a.find("=") ?? a.len()].clone()
+            if name.starts_with("--no-") { spellings.push("--${name[5..name.len()]}") }
+            spellings.push(name)
+        } else {
+            for c in a[1..a.len()].chars() { let s = "-"; s.push_char(c); let stop = wants_value(spec, route, s); spellings.push(s); if stop { break } }
+        }
+        for s in spellings { for c in find { if spec.find_option(c, s) is .Some(id) { out.push(id) } } }
+    }
+    out
+}
+
+/// Matches the command line, filled up from the environment and the configuration files.
+priv fn match_all(app: App, spec: cli.Spec, args: Vec<std.bytes.Bytes>) -> cli.Matches needs { Sys } fails { Stop } {
+    let (route, end) = route_of(spec, args)
+    let extras: Vec<Extra> = []
+    try {
+        if app.config { let f = config_file(app); if std.sys.Fs.exists(f) ?? false { read_file(f, spec, route, false, mut extras)? } }
+        if app.project_config { if project_file(app) is .Some(f) { read_file(f, spec, route, true, mut extras)? } }
+    } catch { f => fail Stop.Fail { f } }
+    let env: Vec<cli.EnvVal> = []
+    let find: Vec<cli.CmdId> = [cli.ROOT_CMD]
+    for r in route { find.push(r.1) }
+    for c in find {
+        for o in options_of(spec, c) {
+            if o.env.is_empty() { continue }
+            let .Some(v) = std.sys.Env.var(o.env) else { continue }
+            env.push(cli.EnvVal { name: o.env.clone(), value: v.clone() })
+            extras.retain { x => x.key != o.long }
+            // As a word it also satisfies a required option; `std.cli` reads flags from `env`.
+            if o.takes { extras.push(Extra { key: o.long.clone(), words: ["--${o.long}=$v"] }) }
+        }
+    }
+    let said = typed(spec, route, args)
+    extras.retain { x => !(find.any { c => spec.find_option(c, "--${x.key}") is .Some(id) && said.contains(id) }) }
+    loop {
+        let all: Vec<std.bytes.Bytes> = []
+        for i in 0..end { all.push(args[i].clone()) }
+        for x in extras { for w in x.words { all.push(bytes_of(w)) } }
+        for i in end..args.len() { all.push(args[i].clone()) }
+        match (try cli.matches_bytes(spec.clone(), all)) {
+            .Ok(m) => { m.env_vals = env; return m },
+            .Err(u) => {
+                // What the user typed wins over a file that says something it can't go with.
+                let n = extras.len()
+                if u.kind is .Error { err: cli.ParseError.Conflict { first_flag, second_flag, .. } } {
+                    let drop = ""
+                    for x in extras { if first_flag == "--${x.key}" || second_flag == "--${x.key}" { drop = x.key.clone() } }
+                    extras.retain { x => x.key != drop }
+                }
+                if extras.len() == n { fail Stop.Usage { u } }
+            },
+        }
+    }
+}

@@ -1,0 +1,69 @@
+/// Documentation from the commands themselves: Markdown, a man page, and what lacks a description.
+namespace vein
+
+priv struct Page { name: str, text: str }
+
+priv fn pages(spec: cli.Spec, cmd: cli.CmdId, name: str, mut out: Vec<Page>) {
+    out.push(Page { name: name.clone(), text: cli.help(spec, cmd, .Long).trim_end() })
+    for c in commands_of(spec, cmd) { if !is_hidden(spec, cmd, c.0) { pages(spec, c.1, "$name ${c.0}", mut out) } }
+}
+
+priv fn is_hidden(spec: cli.Spec, parent: cli.CmdId, name: str) -> bool {
+    for c in spec.cmds { if c.name == name && c.hidden && spec.find_child(parent, name).is_some() { return true } }
+    false
+}
+
+/// The first part of a help page, and the rest from `Usage:` on.
+priv fn split_help(text: str) -> (str, str) {
+    let at = if text.starts_with("Usage:") { 0u64 } else { (text.find("\nUsage:") ?? text.len()) }
+    (text[0..at].trim(), text[at..text.len()].trim())
+}
+
+pub fn markdown(spec: cli.Spec) -> str {
+    let all: Vec<Page> = []
+    pages(cli.with_wrap(spec.clone(), 90), cli.ROOT_CMD, spec.cmds[0].name, mut all)
+    let out = ""
+    for i in 0..all.len() {
+        let (about, rest) = split_help(all[i].text)
+        out.push("${if i == 0 { "#" } else { "\n##" }} ${all[i].name}\n\n")
+        if !about.is_empty() { out.push("$about\n\n") }
+        out.push("```text\n$rest\n```\n")
+    }
+    out
+}
+
+/// Escapes a line for `man`.
+priv fn roff(l: str) -> str { let s = l.replace("\\", "\\e").replace("-", "\\-"); if s.starts_with(".") || s.starts_with("'") { "\\&$s" } else { s } }
+
+pub fn man(spec: cli.Spec, app: App) -> str {
+    let all: Vec<Page> = []
+    pages(cli.with_wrap(spec.clone(), 72), cli.ROOT_CMD, spec.cmds[0].name, mut all)
+    let out = ".TH \"${app.name.upper()}\" 1 \"\" \"${app.name} ${app.version}\"\n"
+    for i in 0..all.len() {
+        let (about, rest) = split_help(all[i].text)
+        let first = if about.is_empty() { "" } else { about.lines()[0].clone() }
+        out.push(if i == 0 { ".SH NAME\n${roff(app.name)} \\- ${roff(first)}\n.SH SYNOPSIS\n" } else { ".SH ${roff(all[i].name.upper())}\n${roff(first)}\n" })
+        out.push(".nf\n")
+        for l in rest.lines() { out.push("${roff(l)}\n") }
+        out.push(".fi\n")
+    }
+    out
+}
+
+/// Commands and options without a description.
+pub fn undocumented(spec: cli.Spec) -> Vec<str> {
+    let out: Vec<str> = []
+    look(spec, cli.ROOT_CMD, spec.cmds[0].name, mut out)
+    out
+}
+
+priv fn look(spec: cli.Spec, cmd: cli.CmdId, name: str, mut out: Vec<str>) {
+    if split_help(cli.help(spec, cmd, .Long)).0.is_empty() { out.push(name.clone()) }
+    for o in options_of(spec, cmd) {
+        let bare = o.help.is_empty() || o.help.starts_with("[")
+        // Shared options would come up again under every command.
+        let line = "--${o.long}"
+        if bare && !o.hidden && spec.find_option(cmd, line).is_some() { out.push("$name $line") }
+    }
+    for c in commands_of(spec, cmd) { look(spec, c.1, "$name ${c.0}", mut out) }
+}

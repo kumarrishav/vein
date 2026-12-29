@@ -1,0 +1,215 @@
+namespace vein.vein_tests
+
+@derive(cli.Value, Copy, Eq, Show)
+pub enum Size { Small, Large }
+
+/// Runs a shop.
+@derive(cli.Command)
+pub struct Shop { common: vein.Common, cmd: Cmd }
+
+@derive(cli.Command)
+pub enum Cmd {
+    /// Add an item
+    Add {
+        /// Its name
+        @cli.Command(positional: true) name: Option<str> = .None,
+        /// How many
+        @cli.Command(short: "n") count: u64 = 1,
+        /// Labels
+        tag: Vec<str> = [],
+        /// Who pays
+        @cli.Command(env: "SHOP_PAYER") payer: str,
+        /// Wrap it
+        @cli.Command(negatable: true) wrap: bool = true,
+        /// As it comes
+        @cli.Command(conflicts: "size") plain: bool = false,
+        /// How big
+        size: Option<Size> = .None,
+    },
+    /// List items
+    List,
+    /// Remove everything
+    Clear,
+    /// Work with suppliers
+    Supplier(Supplier),
+}
+
+@derive(cli.Command)
+pub enum Supplier {
+    /// Add a supplier
+    Add {
+        /// Where
+        url: str = "none",
+        silent: bool = false,
+    },
+}
+
+fn act(s: Shop) needs { vein.Sys } fails { vein.Fail } {
+    vein.apply(s.common)
+    match s.cmd {
+        .Add { name, count, tag, payer, wrap, plain, size } => {
+            let n = match name { .Some(n) => n.clone(), .None => vein.ask("Name?")? }
+            let z = match size { .Some(z) => "$z", .None => "any" }
+            vein.say("$n x$count [${std.text.join(tag, " ")}] $payer wrap=$wrap plain=$plain $z")
+            vein.ok("added")
+        },
+        .List => vein.table(["Name", "Count"], [["tea", "2"], ["long name", "10"]]),
+        .Clear => { if !vein.confirm("Remove everything?")? { fail vein.exit(4) }; vein.say("cleared") },
+        .Supplier(.Add { url, .. }) => if url == "bad" { fail vein.Fail { what: "no such supplier", hint: "shop supplier add", code: 3 } } else { vein.say(url) },
+    }
+}
+
+const APP: vein.App = vein.App { name: "shop", version: "1.2.3", config: true, project_config: true, plugins: true }
+
+pub fn shop(line: str) -> u8 needs { vein.Sys } { vein.run_args<Shop>(APP, vein.words(line)) { s => try act(s) } }
+
+test "commands, results and messages" {
+    provide { vein.Test } {
+        assert shop("add tea --payer me -n 3 --tag a --tag b --no-wrap --size large") == 0
+        assert vein.printed() == "tea x3 [a b] me wrap=false plain=false vein.vein_tests.Size.Large\n" || vein.printed() == "tea x3 [a b] me wrap=false plain=false Size.Large\n"
+        assert vein.told() == "✓ added\n"
+    }
+    provide { vein.Test } {
+        assert shop("supplier add --url bad") == 3
+        assert vein.told() == "error: no such supplier\n  try: shop supplier add\n"
+        assert vein.printed() == ""
+    }
+    provide { vein.Test } { assert shop("--quiet add tea --payer me") == 0; assert vein.told() == "" }
+    provide { vein.Test } { assert shop("--version") == 0; assert vein.printed() == "shop 1.2.3\n" }
+}
+
+test "what it can't read" {
+    provide { vein.Test } { assert shop("clera") == 2; assert vein.told().contains("a similar subcommand exists: 'clear'") }
+    provide { vein.Test } { assert shop("add x") == 2; assert vein.told().contains("--payer") }
+    provide { vein.Test } { assert shop("help supplier add") == 0; assert vein.printed().contains("Usage: shop supplier add") }
+}
+
+test "json" {
+    provide { vein.Test } { assert shop("--json list") == 0; assert vein.printed() == "[{\"name\":\"tea\",\"count\":\"2\"},{\"name\":\"long name\",\"count\":\"10\"}]\n" }
+    provide { vein.Test } { assert shop("--json supplier add --url bad") == 3; assert vein.told() == "{\"error\":\"no such supplier\",\"hint\":\"shop supplier add\"}\n" }
+    provide { vein.Test } { assert shop("list") == 0; assert vein.printed() == "Name       Count\ntea        2\nlong name  10\n" }
+}
+
+test "questions" {
+    provide { vein.Test } { vein.type_keys("teb\x7fa\r"); assert shop("add --payer me") == 0; assert vein.printed().starts_with("tea x1") }
+    provide { vein.Test } { assert shop("add --payer me") == 2; assert vein.told().contains("cannot ask \"Name?\" here") }
+    provide { vein.Test } { vein.type_keys("\x03"); assert shop("add --payer me") == 130; assert vein.told().contains("cancelled") }
+    provide { vein.Test } { vein.type_keys("n"); assert shop("clear") == 4 }
+    provide { vein.Test } { vein.type_keys("\r"); assert shop("clear") == 4 }
+    provide { vein.Test } { vein.type_keys("y"); assert shop("clear") == 0; assert vein.printed() == "cleared\n" }
+    provide { vein.Test } { assert shop("clear -y") == 0 }
+    provide { vein.Test } {
+        vein.type_keys("\x1b[B\x1b[B\x1b[A\r" )
+        assert vein.select("Which?", ["a", "b", "c"])? == 1
+        vein.type_keys("ee\r")
+        assert vein.select("Which?", ["tea", "coffee", "milk"])? == 1
+        vein.type_keys(" \x1b[B\x1b[B \r")
+        assert vein.select_many("Which?", ["a", "b", "c"])? == [0, 2]
+        vein.type_keys("\x1b[B\r")
+        assert vein.choose<Size>("Size?")? == Size.Large
+        vein.type_keys("x\r\x7f7\r")
+        assert vein.ask_as<u64>("Port?")? == 7
+        assert vein.told().contains("expected a number")
+        assert vein.told().contains("✓ Port? 7") && !vein.told().contains("✓ Port? x")
+        vein.type_keys("\r")
+        assert vein.ask_as<u64>("Port?", default: "80")? == 80
+        vein.type_keys("ac\x1b[Db\r")
+        assert vein.ask("Text?")? == "abc"
+        vein.type_keys("\r")
+        assert vein.ask("Text?", default: "dflt")? == "dflt"
+        vein.type_keys("no\r\x7f\x7fyes\r")
+        assert vein.ask("Text?", check: { t => if t.ends_with("yes") { "" } else { "say yes" } })? == "yes"
+        vein.type_keys("hunter2\r")
+        assert vein.password("Password?")? == "hunter2"
+        assert !vein.told().contains("hunter2")
+    }
+}
+
+const HOME_FILE: str = "/h/.config/shop/config.toml"
+
+test "defaults from a file" {
+    provide { vein.Test } {
+        std.sys.Env.TestControl.set("HOME", "/h")
+        vein.write(HOME_FILE, "quiet = true\npayer = 'top'\n[add]\ncount = 5\ntag = ['x', 'y']\nwrap = false\n[supplier.add]\nurl = 'filed'\n")?
+        assert shop("add tea") == 0
+        assert shop("add tea --payer me -n 2 --tag z --wrap") == 0
+        assert shop("supplier add") == 0
+        let l = vein.printed().lines()
+        assert l[0].starts_with("tea x5 [x y] top wrap=false")
+        assert l[1].starts_with("tea x2 [z] me wrap=true")
+        assert l[2] == "filed"
+        assert vein.told() == ""
+    }
+}
+
+test "the environment is above files and below the command line" {
+    provide { vein.Test } {
+        std.sys.Env.TestControl.set("HOME", "/h")
+        std.sys.Env.TestControl.set("SHOP_PAYER", "env")
+        vein.write(HOME_FILE, "payer = 'file'\n")?
+        assert shop("add a") == 0
+        assert shop("add a --payer typed") == 0
+        assert vein.printed().contains(" env ") && vein.printed().contains(" typed ")
+    }
+}
+
+test "a typed option wins over a file it can't go with" {
+    provide { vein.Test } {
+        std.sys.Env.TestControl.set("HOME", "/h")
+        vein.write(HOME_FILE, "[add]\nsize = 'small'\n")?
+        assert shop("add a --payer p --plain") == 0
+        assert vein.printed().contains("plain=true any")
+    }
+}
+
+test "mistakes in a file are named" {
+    for (text, want) in [("[add]\ncuont = 1\n", "there is no option \"add.cuont\""), ("nope = 1\n", "there is no option \"nope\""), ("[ad]\n", "there is no command \"ad\""), ("a = \n", "line 1"), ("[add]\ncount = 'x'\n", "invalid value 'x' for '--count")] {
+        provide { vein.Test } {
+            std.sys.Env.TestControl.set("HOME", "/h")
+            vein.write(HOME_FILE, text)?
+            assert shop("add a --payer p") == 2
+            assert vein.told().contains(want)
+        }
+    }
+}
+
+test "values are not commands, and what follows -- is left alone" {
+    provide { vein.Test } {
+        std.sys.Env.TestControl.set("HOME", "/h")
+        vein.write(HOME_FILE, "[add]\npayer = 'f'\n[supplier.add]\nurl = 'u'\n")?
+        assert shop("add --tag supplier -- --payer") == 0
+        assert vein.printed().starts_with("--payer x1 [supplier] f")
+    }
+}
+
+test "documentation" {
+    provide { vein.Test } {
+        assert shop("--vein=markdown") == 0
+        let m = vein.printed()
+        assert m.starts_with("# shop\n\nRuns a shop.\n\n```text\nUsage: shop [OPTIONS] <COMMAND>")
+        assert m.contains("\n## shop supplier add\n\nAdd a supplier\n")
+    }
+    provide { vein.Test } { assert shop("--vein=man") == 0; assert vein.printed().contains(".SH NAME\nshop \\- Runs a shop.") }
+    provide { vein.Test } { assert shop("--vein=check") == 0; assert vein.printed() == "shop supplier add --silent\n" }
+}
+
+test "a page ends with a line break" {
+    provide { vein.Test } { vein.page("a\nb"); vein.page("c\n"); assert vein.printed() == "a\nb\nc\n" }
+}
+
+test "steps say how they ended" {
+    provide { vein.Test } {
+        let n: u64 = vein.step("Count") { => .Ok(7u64) }?
+        assert n == 7 && vein.told().starts_with("✓ Count (")
+        let r = try vein.step("Break") { => try vein.read("/none") }
+        assert r is .Err(_) && vein.told().contains("✗ Break (")
+    }
+}
+
+test "tables fit the terminal" {
+    provide { vein.Test } {
+        vein.type_keys("")
+        vein.table(["a", "b"], [["x", std.text.join(["y" for _i in 0u64..200], "")]])
+        for l in vein.printed().lines() { assert vein.width(l) <= 80 }
+    }
+}

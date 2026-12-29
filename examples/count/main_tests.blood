@@ -1,0 +1,24 @@
+namespace count.main_tests
+
+fn run(line: str) -> u8 needs { vein.Sys, std.sys.Stdio } { vein.run_args<count.Args>(count.APP, vein.words(line)) { a => try count.act(a) } }
+
+test "files" {
+    provide { vein.Test } {
+        vein.write("a.txt", "one two\nthrée\n")?
+        assert run("a.txt") == 0
+        assert run("a.txt --json") == 0
+        assert vein.printed() == "a.txt: 2 lines, 3 words, 14 characters\n[{\"name\":\"a.txt\",\"lines\":2,\"words\":3,\"characters\":14}]\n"
+    }
+}
+
+test "a pipe" {
+    provide { vein.Test } {
+        std.sys.Stdio.Capture.feed_text("a b\n")
+        assert run("") == 0
+        assert vein.printed() == "-: 1 lines, 2 words, 4 characters\n"
+    }
+}
+
+test "a file that isn't there" {
+    provide { vein.Test } { assert run("none.txt") == 1; assert vein.told().contains("none.txt") }
+}

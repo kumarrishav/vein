@@ -1,0 +1,189 @@
+/// Results, messages, tables and progress.
+namespace vein
+
+pub const BOLD: str = "1"
+pub const DIM: str = "2"
+pub const RED: str = "31"
+pub const GREEN: str = "32"
+pub const YELLOW: str = "33"
+pub const BLUE: str = "34"
+pub const CYAN: str = "36"
+
+/// `text` in `style`, one of the constants above or several joined by `;`. Printing it with this
+/// package removes the style where it can't be shown.
+pub fn paint(text: str, style: str) -> str { "\x1b[${style}m$text\x1b[0m" }
+/// `text` as a link to `url` in terminals that can open one.
+pub fn link(text: str, url: str) -> str { "\x1b]8;;$url\x1b\\$text\x1b]8;;\x1b\\" }
+
+/// `text` without styles and links.
+pub fn plain(text: str) -> str {
+    if !text.contains("\x1b") { return text.clone() }
+    let b: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 27 && i + 1 < b.len() && b[i + 1] == '[' {
+            i += 2
+            while i < b.len() && (b[i] < 64 || b[i] > 126) { i += 1 }
+            i += 1
+        } else if b[i] == 27 && i + 1 < b.len() && b[i + 1] == ']' {
+            i += 2
+            while i < b.len() && b[i] != 7 && !(b[i] == 27 && i + 1 < b.len() && b[i + 1] == '\\') { i += 1 }
+            i += if i < b.len() && b[i] == 27 { 2u64 } else { 1u64 }
+        } else { out.push_byte(b[i]); i += 1 }
+    }
+    out.into_str_lossy()
+}
+
+/// Terminal cells `text` takes.
+pub fn width(text: str) -> u64 { plain(text).str_width() }
+
+/// `text` cut to `w` cells, with `…` when something is missing.
+pub fn fit(text: str, w: u64) -> str {
+    if width(text) <= w { return text.clone() }
+    let out = ""
+    let used: u64 = 0
+    for c in plain(text).chars() {
+        let s = ""
+        s.push_char(c)
+        if used + s.str_width() + 1 > w { break }
+        used += s.str_width()
+        out.push(s)
+    }
+    if w > 0 { out.push("…") }
+    out
+}
+
+/// A line of the result, on standard output.
+pub fn say(text: str) needs { Term } { print("$text\n") }
+
+/// The same without a line end.
+pub fn print(text: str) needs { Term } { Term.out(if Term.mode().color_out { text.clone() } else { plain(text) }) }
+
+/// A line for the person at the keyboard, on standard error.
+pub fn message(text: str) needs { Term } { Term.err(if Term.mode().color { "$text\n" } else { "${plain(text)}\n" }) }
+
+priv fn talks() -> bool needs { Term } { let m = Term.mode(); !m.quiet && !m.json }
+
+pub fn ok(text: str) needs { Term } { if talks() { message("${paint("✓", GREEN)} $text") } }
+pub fn info(text: str) needs { Term } { if talks() { message(text) } }
+pub fn warn(text: str) needs { Term } { if !Term.mode().json { message("${paint("warning:", YELLOW)} $text") } }
+/// Only with `--verbose`.
+pub fn detail(text: str) needs { Term } { if Term.mode().verbose { message(paint(text, DIM)) } }
+
+/// The result: `value` with `--json`, otherwise `text`.
+pub fn result<T: std.Json>(value: T, text: str) needs { Term } {
+    if Term.mode().json { say(std.json.encode(value)) } else { say(text) }
+}
+
+/// Columns under headings. With `--json`, a list of objects instead. On a terminal the widest
+/// column gives way when the table is too wide.
+pub fn table(head: Vec<str>, rows: Vec<Vec<str>>) needs { Term } {
+    if Term.mode().json { say(rows_json(head, rows)); return }
+    let widths = [width(h) for h in head]
+    for r in rows { for i in 0..std.num.min<u64>(r.len(), widths.len()) { widths[i] = std.num.max<u64>(widths[i], width(r[i])) } }
+    if Term.out_is_tty() {
+        let room = Term.size().1
+        loop {
+            let total: u64 = 0
+            let big: u64 = 0
+            for i in 0..widths.len() { total += widths[i] + 2; if widths[i] > widths[big] { big = i } }
+            if total <= room + 2 || widths[big] <= 8 { break }
+            widths[big] = widths[big] - 1
+        }
+    }
+    say(row_of([paint(h, BOLD) for h in head], widths))
+    for r in rows { say(row_of(r, widths)) }
+}
+
+priv fn row_of(cells: Vec<str>, widths: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..std.num.min<u64>(cells.len(), widths.len()) {
+        // A line break in a cell would break the table.
+        let raw = cells[i].replace("\n", " ")
+        let c = if width(raw) > widths[i] { fit(raw, widths[i]) } else { raw }
+        out.push(c)
+        if i + 1 < cells.len() { for _ in width(c)..widths[i] + 2 { out.push(" ") } }
+    }
+    out.trim_end()
+}
+
+priv fn rows_json(head: Vec<str>, rows: Vec<Vec<str>>) -> str {
+    let all: Vec<str> = []
+    for r in rows {
+        let parts: Vec<str> = []
+        for i in 0..std.num.min<u64>(r.len(), head.len()) { parts.push("${std.json.encode(head[i].lower())}:${std.json.encode(plain(r[i]))}") }
+        all.push("{${std.text.join(parts, ",")}}")
+    }
+    "[${std.text.join(all, ",")}]"
+}
+
+priv fn seconds(ns: u64) -> str {
+    let t = ns / 100_000_000
+    if t < 600 { "${t / 10}.${t % 10}s" } else { "${t / 600}m ${t / 10 % 60}s" }
+}
+
+/// Shows `text` while `body` works, then how long it took:
+/// `vein.step("Build") { => try build() }?`
+pub fn step<R>(text: str, body: () -> Result<R, Fail>) -> R needs { Term } fails { Fail } {
+    let live = talks() && Term.interactive()
+    let t0 = std.perf.now_ns()
+    if live { Term.err("… $text") }
+    let r = body()
+    step_end(text, live, r is .Ok(_), t0)
+    match move r { .Ok(v) => v, .Err(f) => fail f }
+}
+
+priv fn step_end(text: str, live: bool, good: bool, t0: u64) needs { Term } {
+    if live { Term.err("\r\x1b[K") }
+    if !talks() { return }
+    let took = paint("(${seconds(std.perf.now_ns() - t0)})", DIM)
+    message("${if good { paint("✓", GREEN) } else { paint("✗", RED) }} $text $took")
+}
+
+/// Progress towards `total`, or a spinner while `total` is 0. Call `tick` as the work goes on;
+/// it draws at most 20 times a second.
+pub struct Progress {
+    pub text: str
+    pub total: u64 = 0
+    pub at: u64 = 0
+    priv drawn: u64 = 0
+    priv frame: u64 = 0
+    priv t0: u64 = 0
+}
+
+pub fn progress(text: str, total: u64) -> Progress { Progress { text: text.clone(), total, t0: std.perf.now_ns() } }
+
+pub fn Progress.tick(mut p: Progress, n: u64) needs { Term } {
+    p.at += n
+    let now = std.perf.now_ns()
+    if now < p.drawn + 50_000_000 || !talks() || !Term.interactive() { return }
+    p.drawn = now
+    p.frame += 1
+    let w = Term.size().1
+    let line = if p.total == 0 {
+        let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+        "${frames[p.frame % 10]} ${p.text}${if p.at > 0 { " ${p.at}" } else { "" }}"
+    } else {
+        let at = std.num.min<u64>(p.at, p.total)
+        let full = (at.to_f64() / p.total.to_f64() * 20.0).to_u64()
+        let bar = ""
+        for i in 0u64..20 { bar.push(if i < full { "█" } else { "░" }) }
+        "$bar ${(at.to_f64() / p.total.to_f64() * 100.0).to_u64()}% ${p.text}"
+    }
+    Term.err("\r\x1b[K${fit(line, w - 1)}")
+}
+
+/// Replaces the bar with a finished line.
+pub fn Progress.finish(move p: Progress) needs { Term } { step_end(p.text, talks() && Term.interactive(), true, p.t0) }
+
+test "styles, widths and cutting" {
+    assert plain(paint("héllo", RED)) == "héllo"
+    assert plain(link("docs", "https://example.com")) == "docs"
+    assert width(paint("日本", BOLD)) == 4
+    assert fit("abcdef", 4) == "abc…"
+    assert fit("日本語", 4) == "日…"
+    assert row_of(["a", "b\nc"], [3, 9]) == "a    b c"
+    assert seconds(1_250_000_000) == "1.2s"
+    assert seconds(125_000_000_000) == "2m 5s"
+}

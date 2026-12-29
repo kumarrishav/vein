@@ -1,0 +1,259 @@
+/// Starts, checks and releases command-line programs.
+namespace vein.tool
+
+const VERSION: str = "0.1.0"
+const APP: vein.App = vein.App { name: "vein", version: VERSION }
+priv const SOURCE: str = ".Git { url: \"https://github.com/kumarrishav/vein.git\", tag: \"v${VERSION}\", path: \"lib\" }"
+
+/// Build and ship command-line programs in Blood
+@derive(cli.Command)
+pub struct Args { common: vein.Common, cmd: Cmd }
+
+@derive(cli.Command)
+pub enum Cmd {
+    /// Start a program in a new folder
+    New {
+        /// The program's name; asks when left out
+        @cli.Command(positional: true) name: Option<str> = .None,
+        /// One line on what it does
+        about: Option<str> = .None,
+        /// Its GitHub repository, as OWNER/NAME
+        repo: Option<str> = .None,
+        /// Take the library from another Git repository
+        @cli.Command(hidden: true) vein_git: Option<str> = .None,
+    },
+    /// See whether the program is ready to release
+    Check,
+    /// Build the program and put it in ~/.local/bin
+    Install {
+        /// Put it in another folder
+        dir: Option<str> = .None,
+    },
+    /// Write docs/NAME.md and the man page docs/NAME.1
+    Docs,
+    /// Check, set the version, commit and tag; GitHub then builds and publishes it
+    Release {
+        /// patch, minor, major or a version such as 1.0.0
+        @cli.Command(positional: true) version: str,
+    },
+}
+
+pub fn act(a: Args) needs { vein.Sys } fails { vein.Fail } {
+    vein.apply(a.common)
+    match a.cmd {
+        .New { name, about, repo, vein_git } => create(name, about, repo, vein_git)?,
+        .Check => {
+            let bad = problems(project()?)?
+            if bad > 0 { fail vein.Fail { what: "${count(bad, "problem")} to fix before a release" } }
+            vein.ok("Ready to release")
+        },
+        .Install { dir } => install(project()?, dir ?? "${std.sys.Env.var("HOME") ?? ""}/.local/bin")?,
+        .Docs => write_docs(project()?)?,
+        .Release { version } => release(project()?, version)?,
+    }
+}
+
+pub fn main() -> u8 { provide { vein.Host } { vein.run<Args>(APP) { a => try act(a) } } }
+
+fn count(n: u64, what: str) -> str { if n == 1 { "1 $what" } else { "$n ${what}s" } }
+
+// ── new ──────────────────────────────────────────────────────────────────────────────────────
+
+/// What is wrong with a program's name, or nothing.
+pub fn bad_name(name: str) -> str {
+    if name.is_empty() || !(name[0..1] >= "a" && name[0..1] <= "z") { return "a name starts with a lower-case letter" }
+    for c in name.chars() { if !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') && c != '-' { return "a name has only lower-case letters, digits and -" } }
+    if name.ends_with("-") || name.contains("--") { return "a name has - only between words" }
+    if name.len() > 40 { return "a name has at most 40 letters" }
+    if name == "vein" || name == "std" || name == "cli" || name == "toml" { return "$name is taken by a library" }
+    ""
+}
+
+fn bad_repo(r: str) -> str {
+    let p = r.split("/")
+    if p.len() != 2 || p[0].is_empty() || p[1].is_empty() { return "write it as OWNER/NAME" }
+    for c in r.chars() { if !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') && !(c >= '0' && c <= '9') && c != '-' && c != '_' && c != '.' && c != '/' { return "write it as OWNER/NAME" } }
+    ""
+}
+
+/// The description ends up in Blood, Markdown, shell and Ruby.
+fn bad_about(t: str) -> str {
+    for c in ["\"", "\\", "$", "`", "\n", "#{", "@"] { if t.contains(c) { return "leave out quotes, \\, $, `, @ and line breaks" } }
+    ""
+}
+
+fn create(name: Option<str>, about: Option<str>, repo: Option<str>, vein_git: Option<str>) needs { vein.Sys } fails { vein.Fail } {
+    let n = match name { .Some(n) => n.clone(), .None => vein.ask("What is it called?", check: { t => bad_name(t) })? }
+    if !bad_name(n).is_empty() { fail vein.Fail { what: bad_name(n), code: 2 } }
+    if vein.exists(n) { fail vein.Fail { what: "$n exists already", hint: "vein new another-name" } }
+    // Asked only of somebody who is there; a script gets the defaults.
+    let there = vein.Term.interactive() && name.is_none()
+    let d = match about { .Some(d) => d.clone(), .None => if there { vein.ask("What does it do, in one line?", default: "Does one thing well", check: { t => bad_about(t) })? } else { "Does one thing well" } }
+    if !bad_about(d).is_empty() { fail vein.Fail { what: "in --about, ${bad_about(d)}", code: 2 } }
+    let r = match repo { .Some(r) => r.clone(), .None => if there { vein.ask("GitHub repository?", default: "OWNER/$n", check: { t => bad_repo(t) })? } else { "OWNER/$n" } }
+    if !bad_repo(r).is_empty() { fail vein.Fail { what: "in --repo, ${bad_repo(r)}", code: 2 } }
+    let source = match vein_git {
+        .Some(url) => ".Git { url: \"$url\", rev: \"${vein.output(["git", "ls-remote", url.clone(), "HEAD"])?.split("\t")[0]}\", path: \"lib\" }",
+        .None => SOURCE.clone(),
+    }
+    for f in files() {
+        let text = f.text.replace("@SPACE@", n.replace("-", "_")).replace("@NAME@", n).replace("@ABOUT@", d).replace("@REPO@", r).replace("@VEIN@", source)
+        vein.write("$n/${f.path}", text)?
+        if f.run { let _ = vein.output(["chmod", "+x", "$n/${f.path}"])? }
+    }
+    if !in_git(n) { let _ = vein.output(["git", "init", "-q", "-b", "main"], n)? }
+    let blood = compiler()?
+    let fetched = try vein.step("Fetch the library") { => try vein.output([blood.clone(), "pkg", "lock"], n) }
+    if fetched is .Err(f) { vein.warn("${f.what}\nRun `blood pkg lock` in $n to try again.") }
+    vein.ok("Created $n")
+    vein.info("\n  cd $n\n  blood run -- greet\n  blood test\n  vein check\n")
+}
+
+/// The compiler, also where its installer puts it when that isn't in `PATH`.
+fn compiler() -> str needs { std.sys.Env, std.sys.Fs } fails { vein.Fail } {
+    if std.sys.which("blood", .BinaryOnly) is .Some(b) { return b.clone() }
+    let own = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+    if !vein.exists(own) { fail vein.Fail { what: "Blood is not installed", hint: "curl -fsSL https://blood-lang.org/install.sh | sh" } }
+    own
+}
+
+fn in_git(dir: str) -> bool needs { std.sys.Process } { (vein.output(["git", "rev-parse", "--git-dir"], dir) ?? "").len() > 0 }
+
+// ── the project in this folder ───────────────────────────────────────────────────────────────
+
+pub struct Project { pub name: str, pub space: str, pub version: str }
+
+/// The text between `before` and the next quote.
+pub fn quoted(text: str, before: str) -> str {
+    if !text.contains(before) { return "" }
+    let from = (text.find(before) ?? 0) + before.len()
+    let rest = text[from..text.len()].clone()
+    rest[0..rest.find("\"") ?? 0].clone()
+}
+
+fn project() -> Project needs { vein.Sys } fails { vein.Fail } {
+    if !vein.exists("package.blood") || !vein.exists("main.blood") { fail vein.Fail { what: "there is no program in this folder", hint: "vein new NAME" } }
+    let p = vein.read("package.blood")?
+    let m = vein.read("main.blood")?
+    let space = quoted(p, "name: \"")
+    let name = quoted(m, "vein.App { name: \"")
+    if name.is_empty() || space.is_empty() { fail vein.Fail { what: "main.blood has no `vein.App { name: \"…\" }`" } }
+    Project { name, space, version: quoted(p, "version: \"") }
+}
+
+fn build(p: Project, out: str) needs { vein.Sys } fails { vein.Fail } {
+    let blood = compiler()?
+    let _ = vein.step("Build") { => try vein.output([blood.clone(), "build", "${p.space}.main", "-o", out.clone()]) }?
+}
+
+/// The programs keep their folder: `mktemp` names differ for every run.
+fn temp() -> str needs { std.sys.Process } fails { vein.Fail } { vein.output(["mktemp", "-d"])? }
+fn drop_temp(dir: str) needs { std.sys.Fs } { let _ = std.sys.Fs.remove_tree(dir) ?? () }
+
+// ── check ────────────────────────────────────────────────────────────────────────────────────
+
+/// Prints what is wrong and answers how much of it stops a release.
+fn problems(p: Project) -> u64 needs { vein.Sys } fails { vein.Fail } {
+    let bad: Vec<str> = []
+    let main = vein.read("main.blood")?
+    if quoted(main, "VERSION: str = \"") != p.version { bad.push("the version is ${p.version} in package.blood but ${quoted(main, "VERSION: str = \"")} in main.blood") }
+    let tested = true
+    let blood = compiler()?
+    for (what, verb) in [("Types", "check"), ("Tests", "test")] {
+        match (try vein.step(what) { => try vein.output([blood.clone(), verb.clone()]) }) { .Ok(_) => (), .Err(f) => { vein.message(f.what); bad.push("${what.lower()} failed"); tested = false } }
+    }
+    if tested {
+        let dir = temp()?
+        defer drop_temp(dir)
+        let exe = "$dir/${p.name}"
+        build(p, exe)?
+        let v = vein.output([exe.clone(), "--version"])?
+        if v != "${p.name} ${p.version}" { bad.push("--version prints \"$v\" instead of \"${p.name} ${p.version}\"") }
+        for l in vein.output([exe.clone(), "--vein=check"])?.lines() { bad.push("$l has no description; write one in a /// line above it") }
+    }
+    for f in ["README.md", "install.sh", ".github/workflows/release.yml"] {
+        if !vein.exists(f) { bad.push("$f is missing") }
+        else if vein.read(f)?.contains("OWNER/") && f != ".github/workflows/release.yml" { bad.push("$f still says OWNER/ instead of your GitHub name") }
+    }
+    if !vein.exists("LICENSE") { vein.warn("there is no LICENSE, so others may not use it") }
+    for b in bad { vein.message("${vein.paint("✗", vein.RED)} $b") }
+    bad.len()
+}
+
+// ── install and docs ─────────────────────────────────────────────────────────────────────────
+
+fn install(p: Project, dir: str) needs { vein.Sys } fails { vein.Fail } {
+    let _ = vein.output(["mkdir", "-p", dir.clone()])?
+    let part = "$dir/.${p.name}.part"
+    build(p, part)?
+    // Moved in one step: overwriting a running program would kill it.
+    let _ = vein.output(["mv", "-f", part.clone(), "$dir/${p.name}"])?
+    vein.ok("Installed ${p.name} ${p.version} in $dir")
+    if !(std.sys.Env.var("PATH") ?? "").split(":").contains(dir) { vein.warn("$dir is not in your PATH") }
+}
+
+fn write_docs(p: Project) needs { vein.Sys } fails { vein.Fail } {
+    let dir = temp()?
+    defer drop_temp(dir)
+    let exe = "$dir/${p.name}"
+    build(p, exe)?
+    vein.write("docs/${p.name}.md", "${vein.output([exe.clone(), "--vein=markdown"])?}\n")?
+    vein.write("docs/${p.name}.1", "${vein.output([exe.clone(), "--vein=man"])?}\n")?
+    vein.ok("Wrote docs/${p.name}.md and docs/${p.name}.1")
+}
+
+// ── release ──────────────────────────────────────────────────────────────────────────────────
+
+fn parts(v: str) -> Option<(u64, u64, u64)> {
+    let p = v.split(".")
+    if p.len() != 3 { return .None }
+    for x in p { if x.is_empty() || x.len() > 9 || (x.len() > 1 && x.starts_with("0")) { return .None }; for c in x.chars() { if c < '0' || c > '9' { return .None } } }
+    .Some((std.num.parse_u64(p[0]) ?? 0, std.num.parse_u64(p[1]) ?? 0, std.num.parse_u64(p[2]) ?? 0))
+}
+
+/// The version `how` leads to, or what is wrong with it.
+pub fn next_version(now: str, how: str) -> str fails { vein.Fail } {
+    let (a, b, c) = parts(now) ?? (0u64, 0u64, 0u64)
+    if how == "patch" { return "$a.$b.${c + 1}" }
+    if how == "minor" { return "$a.${b + 1}.0" }
+    if how == "major" { return "${a + 1}.0.0" }
+    let want = if how.starts_with("v") { how[1..how.len()].clone() } else { how.clone() }
+    let .Some((x, y, z)) = parts(want) else { fail vein.Fail { what: "$how is not a version", hint: "vein release ${a}.${b + 1}.0", code: 2 } }
+    // The first release may keep the version a new program starts with.
+    if x < a || (x == a && y < b) || (x == a && y == b && z < c) { fail vein.Fail { what: "$want is older than $now", code: 2 } }
+    want
+}
+
+fn set_version(p: Project, to: str) needs { vein.Sys } fails { vein.Fail } {
+    for f in ["package.blood", "main.blood"] {
+        let before = if f == "package.blood" { "version: \"" } else { "VERSION: str = \"" }
+        let text = vein.read(f)?
+        vein.write(f, text.replace("$before${p.version}\"", "$before$to\""))?
+    }
+}
+
+fn release(p: Project, how: str) needs { vein.Sys } fails { vein.Fail } {
+    let to = next_version(p.version, how)?
+    let tag = "v$to"
+    if !vein.output(["git", "status", "--porcelain"])?.is_empty() { fail vein.Fail { what: "there are changes that are not committed", hint: "git status" } }
+    let branch = vein.output(["git", "branch", "--show-current"])?
+    if branch.is_empty() { fail vein.Fail { what: "no branch is checked out", hint: "git switch main" } }
+    if !vein.output(["git", "tag", "--list", tag.clone()])?.is_empty() { fail vein.Fail { what: "$tag exists already", hint: "vein release patch" } }
+    if !vein.confirm("Release ${p.name} $to? (now ${p.version})", true)? { fail vein.exit(1) }
+    set_version(p, to)?
+    let next = Project { version: to.clone(), ..p.clone() }
+    let bad = match (try problems(next)) { .Ok(n) => n, .Err(f) => { vein.message(f.what); 1u64 } }
+    if bad > 0 {
+        set_version(next, p.version)?
+        fail vein.Fail { what: "not released: ${count(bad, "problem")} to fix first; nothing was changed" }
+    }
+    if to != p.version { let _ = vein.output(["git", "commit", "-q", "-m", "Release $to", "--", "package.blood", "main.blood"])? }
+    let _ = vein.output(["git", "tag", "-a", tag.clone(), "-m", "${p.name} $to"])?
+    vein.ok("Tagged $tag")
+    let push = "git push --atomic origin $branch $tag"
+    if vein.output(["git", "remote"])?.lines().contains("origin") && vein.confirm("Push $branch and $tag to origin? GitHub then publishes $to for everyone", false)? {
+        let code = vein.run_program(["git", "push", "--atomic", "origin", branch.clone(), tag.clone()])?
+        if code != 0 { fail vein.Fail { what: "nothing was pushed", hint: push } }
+        vein.ok("Pushed; watch it with: gh run watch")
+    } else { vein.info("To publish it: $push") }
+}

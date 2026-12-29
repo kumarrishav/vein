@@ -1,0 +1,29 @@
+namespace deploy.main_tests
+
+fn run(line: str) -> u8 needs { vein.Sys } { vein.run_args<deploy.Args>(deploy.APP, vein.words(line)) { a => try deploy.act(a) } }
+
+test "asks for what is missing" {
+    provide { vein.Test } {
+        // staging; the first service; accept
+        vein.type_keys("\r \r")
+        assert run("up -n 1") == 0
+        assert vein.printed() == "Service  Copies\napi      1\n"
+    }
+}
+
+test "asks nothing when everything is said" {
+    provide { vein.Test } { assert run("up --to production --service web --yes -n 1") == 0 }
+    provide { vein.Test } { assert run("up --to production --service web -n 1") == 2 }
+}
+
+test "the environment gives a default" {
+    provide { vein.Test } {
+        std.sys.Env.TestControl.set("DEPLOY_COPIES", "3")
+        assert run("--json up --to staging --service web") == 0
+        assert vein.printed() == "[{\"service\":\"web\",\"copies\":\"3\"}]\n"
+    }
+}
+
+test "refuses a service that isn't there" {
+    provide { vein.Test } { assert run("up --to staging --service db") == 2; assert vein.told().contains("no service \"db\"") }
+}

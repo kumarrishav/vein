@@ -1,0 +1,32 @@
+namespace todo.main_tests
+
+fn run(line: str) -> u8 needs { vein.Sys } { vein.run_args<todo.Args>(todo.APP, vein.words(line)) { a => try todo.act(a) } }
+
+test "an item from start to finish" {
+    provide { vein.Test } {
+        assert run("add tea -t home") == 0
+        vein.type_keys("Call Bo\r")
+        assert run("add") == 0
+        assert run("done 1") == 0
+        assert run("--json list") == 0
+        assert vein.printed() == "[{\"number\":\"2\",\"text\":\"Call Bo\",\"tags\":\"\",\"done\":\"no\"}]\n"
+    }
+}
+
+test "a number that isn't there" {
+    provide { vein.Test } {
+        assert run("done 7") == 3
+        assert vein.told() == "error: there is no item 7\n  try: todo list\n"
+    }
+}
+
+test "clearing asks first" {
+    provide { vein.Test } {
+        assert run("add tea") == 0
+        vein.type_keys("n")
+        assert run("clear") == 1
+        assert run("clear --yes") == 0
+        assert run("list") == 0
+        assert vein.told().contains("Nothing to do")
+    }
+}
