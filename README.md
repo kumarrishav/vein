@@ -136,7 +136,7 @@ test "asks who" {
 | `vein docs` | writes a Markdown reference and a man page |
 | `vein release minor` | checks, sets the version, commits, tags, and asks before pushing |
 
-The pushed tag makes GitHub build for macOS (Apple and Intel) and Linux (x64 and ARM), and publish the downloads with checksums and a Homebrew formula. Users install with the one-line `curl` command in the project's README.
+The pushed tag makes GitHub build for macOS (Apple and Intel) and Linux (x64 and ARM), and publish the downloads with checksums and a Homebrew formula. Release builds use `--lto full`, which makes them smaller and faster. Users install with the one-line `curl` command in the project's README.
 
 ## Examples
 

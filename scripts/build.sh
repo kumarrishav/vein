@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # Builds the release programs this machine can build, into dist/. On Linux it needs Docker.
+# `--lto full` makes the program smaller and faster; it only costs time here. Adding `--opt z` makes
+# it much smaller still, but heavy work slower.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' workspace.blood)
 mkdir -p dist
 PATH=$PATH:$HOME/.blood/bin
 if [ "$(uname -s)" = Darwin ]; then
-  blood build vein.tool.main -o dist/vein
+  blood build vein.tool.main --lto full -o dist/vein
   dist/vein --version
   scripts/pack.sh dist/vein vein-macos-arm64
-  blood build vein.tool.main -o dist/vein --target x86_64-apple-darwin
+  blood build vein.tool.main --lto full -o dist/vein --target x86_64-apple-darwin
   scripts/pack.sh dist/vein vein-macos-x64
   exit
 fi
@@ -30,7 +32,7 @@ docker run --name $container -e BLOOD_VERSION="$blood_version" -v "$PWD:/src:ro"
   mkdir /b; cd /src; tar --exclude=./.git --exclude=./dist --exclude=./.blood -cf - . | tar -xf - -C /b; cd /b
   blood pkg fetch
   blood test
-  blood build vein.tool.main -o /vein
+  blood build vein.tool.main --lto full -o /vein
   /vein --version'
 docker cp -q $container:/vein dist/vein
 case "$(uname -m)" in x86_64) arch=x64;; *) arch=arm64;; esac

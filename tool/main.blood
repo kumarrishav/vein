@@ -141,9 +141,9 @@ fn project() -> Project needs { vein.Sys } fails { vein.Fail } {
     Project { name, space, version: quoted(p, "version: \"") }
 }
 
-fn build(p: Project, out: str) needs { vein.Sys } fails { vein.Fail } {
+fn build(p: Project, out: str, release: bool = false) needs { vein.Sys } fails { vein.Fail } {
     let blood = compiler()?
-    let _ = vein.step("Build") { => try vein.output([blood.clone(), "build", "${p.space}.main", "-o", out.clone()]) }?
+    let _ = vein.step("Build") { => try vein.output([blood.clone(), "build", "${p.space}.main", "--lto", if release { "full" } else { "off" }, "-o", out.clone()]) }?
 }
 
 /// The programs keep their folder: `mktemp` names differ for every run.
@@ -185,7 +185,7 @@ fn problems(p: Project) -> u64 needs { vein.Sys } fails { vein.Fail } {
 fn install(p: Project, dir: str) needs { vein.Sys } fails { vein.Fail } {
     let _ = vein.output(["mkdir", "-p", dir.clone()])?
     let part = "$dir/.${p.name}.part"
-    build(p, part)?
+    build(p, part, true)?
     // Moved in one step: overwriting a running program would kill it.
     let _ = vein.output(["mv", "-f", part.clone(), "$dir/${p.name}"])?
     vein.ok("Installed ${p.name} ${p.version} in $dir")

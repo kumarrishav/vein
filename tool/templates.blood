@@ -168,16 +168,18 @@ main
 
 priv const BUILD: str = r##"#!/usr/bin/env bash
 # Builds the release programs this machine can build, into dist/. On Linux it needs Docker.
+# `--lto full` makes the program smaller and faster; it only costs time here. Adding `--opt z` makes
+# it much smaller still, but heavy work slower.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 blood_version=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' package.blood)
 mkdir -p dist
 PATH=$PATH:$HOME/.blood/bin
 if [ "$(uname -s)" = Darwin ]; then
-  blood build @SPACE@.main -o dist/@NAME@
+  blood build @SPACE@.main --lto full -o dist/@NAME@
   dist/@NAME@ --version
   scripts/pack.sh dist/@NAME@ @NAME@-macos-arm64
-  blood build @SPACE@.main -o dist/@NAME@ --target x86_64-apple-darwin
+  blood build @SPACE@.main --lto full -o dist/@NAME@ --target x86_64-apple-darwin
   scripts/pack.sh dist/@NAME@ @NAME@-macos-x64
   exit
 fi
@@ -198,7 +200,7 @@ docker run --name $container -e BLOOD_VERSION="$blood_version" -v "$PWD:/src:ro"
   mkdir /b; cd /src; tar --exclude=./.git --exclude=./dist --exclude=./.blood -cf - . | tar -xf - -C /b; cd /b
   blood pkg fetch
   blood test
-  blood build @SPACE@.main -o /@NAME@
+  blood build @SPACE@.main --lto full -o /@NAME@
   /@NAME@ --version'
 docker cp -q $container:/@NAME@ dist/@NAME@
 case "$(uname -m)" in x86_64) arch=x64;; *) arch=arm64;; esac
