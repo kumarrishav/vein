@@ -1,7 +1,7 @@
 /// The `vein` program: starts, checks and releases command-line programs.
 Package {
     name: "vein.tool"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "vein.tool.main"
     deps: [Dep { name: "vein", caps: [.Env, .Fs, .Process, .Stdio, .Tty] }]
 }

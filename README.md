@@ -168,16 +168,16 @@ The same program, a `greet` and a `list` command, run as `greet Ann --loud`. Med
 
 | | time | memory | to ship |
 |---|---|---|---|
-| Clap 4.6 | 3.0 ms | 1.9 MB | 0.9 MB program |
-| **vein 0.1** | **3.7 ms** | **2.4 MB** | **1.4 MB program** |
+| Clap 4.6 | 2.9 ms | 1.9 MB | 0.9 MB program |
+| **vein 0.1.1** | **3.1 ms** | **2.2 MB** | **1.3 MB program** |
 | Cobra 1.10 | 3.8 ms | 4.9 MB | 3.8 MB program |
-| Click 8.5 | 49 ms | 22 MB | needs Python |
+| Click 8.5 | 48 ms | 22 MB | needs Python |
 | Commander 15 | 55 ms | 53 MB | 0.2 MB, needs Node |
-| yargs 18 | 117 ms | 65 MB | 0.9 MB, needs Node |
-| oclif 5 | 125 ms | 68 MB | 4.3 MB, needs Node |
-| Typer 0.31 | 153 ms | 36 MB | needs Python |
+| yargs 18 | 115 ms | 65 MB | 0.9 MB, needs Node |
+| oclif 5 | 122 ms | 68 MB | 4.3 MB, needs Node |
+| Typer 0.31 | 149 ms | 36 MB | needs Python |
 
-Starting any program takes 2.5 ms of that, and starting Node 37 ms. The vein program is what `vein new` writes, so its size includes questions, configuration files and JSON; the others only parse. Clap can be stripped to 0.7 MB and Cobra to 2.5 MB. The programs are in [`bench`](bench): `bench/setup.sh && python3 bench/measure.py`.
+Starting any program takes 2.5 ms of that, and starting Node 37 ms. The vein program is what `vein new` writes, built with `--lto full` as its releases are; its size includes questions, configuration files and JSON, while the others only parse. Clap and Cobra are built with their usual release settings: Clap can be stripped to 0.7 MB and Cobra to 2.5 MB, and Clap built for size alone is 0.4 MB. The programs are in [`bench`](bench): `bench/setup.sh && python3 bench/measure.py`.
 
 Not included: updating itself, Windows, and full-screen programs (Blood has `tui` for those).
 

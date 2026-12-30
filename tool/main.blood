@@ -1,7 +1,7 @@
 /// Starts, checks and releases command-line programs.
 namespace vein.tool
 
-const VERSION: str = "0.1.0"
+const VERSION: str = "0.1.1"
 const APP: vein.App = vein.App { name: "vein", version: VERSION }
 priv const SOURCE: str = ".Git { url: \"https://github.com/kumarrishav/vein.git\", tag: \"v${VERSION}\", path: \"lib\" }"
 

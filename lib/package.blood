@@ -1,7 +1,7 @@
 /// vein: everything a command-line program needs around `std.cli`.
 Package {
     name: "vein"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: [.Env, .Fs, .Process, .Stdio, .Tty]
     deps: [Dep { name: "toml", source: .Blood, caps: [] }]
 }
