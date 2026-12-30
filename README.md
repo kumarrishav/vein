@@ -162,6 +162,23 @@ Each is a complete program with tests. Try one with `cd examples/todo && blood r
 | Starts a project | yes | no | yes | no | `cobra-cli` | no |
 | Releases it | yes | no | yes | no | no | no |
 
+## Speed and size
+
+The same program, a `greet` and a `list` command, run as `greet Ann --loud`. Median of 50 runs on an Apple M1 with macOS 26.
+
+| | time | memory | to ship |
+|---|---|---|---|
+| Clap 4.6 | 3.0 ms | 1.9 MB | 0.9 MB program |
+| **vein 0.1** | **3.7 ms** | **2.4 MB** | **1.4 MB program** |
+| Cobra 1.10 | 3.8 ms | 4.9 MB | 3.8 MB program |
+| Click 8.5 | 49 ms | 22 MB | needs Python |
+| Commander 15 | 55 ms | 53 MB | 0.2 MB, needs Node |
+| yargs 18 | 117 ms | 65 MB | 0.9 MB, needs Node |
+| oclif 5 | 125 ms | 68 MB | 4.3 MB, needs Node |
+| Typer 0.31 | 153 ms | 36 MB | needs Python |
+
+Starting any program takes 2.5 ms of that, and starting Node 37 ms. The vein program is what `vein new` writes, so its size includes questions, configuration files and JSON; the others only parse. Clap can be stripped to 0.7 MB and Cobra to 2.5 MB. The programs are in [`bench`](bench): `bench/setup.sh && python3 bench/measure.py`.
+
 Not included: updating itself, Windows, and full-screen programs (Blood has `tui` for those).
 
 ## Work on vein

@@ -14,7 +14,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: The tag is the program's version
@@ -31,7 +31,7 @@ jobs:
       - run: scripts/build.sh
       - name: The install script works
         run: DOWNLOAD_URL=file://$PWD/dist INSTALL_DIR=$RUNNER_TEMP/bin ./install.sh && "$RUNNER_TEMP/bin/vein" --version
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.runner }}
           path: dist/*
@@ -42,10 +42,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/download-artifact@v5
+      - uses: actions/download-artifact@v8
         with:
           path: dist
           merge-multiple: true
